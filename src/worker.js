@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.6.10';
+const VERSION = '1.6.11';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -176,7 +176,8 @@ async function route(request, env, ctx) {
     const t0 = Date.now();
     const audited = !READ_ACTIONS.includes(body.action);
     try {
-      const data = await agentCall(env, srv, body.action, params, ['reset', 'upgrade', 'coreupgrade'].includes(body.action) ? 300000 : 60000);
+      const needsRestart = ['reset', 'upgrade', 'coreupgrade', 'trafficon', 'trafficoff'].includes(body.action);
+      const data = await agentCall(env, srv, body.action, params, needsRestart ? 300000 : 60000);
       if (audited) note('op', ACTION_NAMES[body.action] || body.action, { srv: srv.name, ok: true, msg: params.items || params.mode || '' });
       return json({ ok: true, data, ms: Date.now() - t0 });
     } catch (e) {
@@ -1839,7 +1840,13 @@ let PAGE_PARTS = null;
 function pageParts() {
   if (!PAGE_PARTS) {
     const a = PAGE.indexOf('<script>'), b = PAGE.lastIndexOf('</script>');
-    const js = 'const createZonedClock = (' + createZonedClock.toString() + ');\n' + PAGE.slice(a + 8, b);
+    const js = [
+      'const createZonedClock = (' + createZonedClock.toString() + ');',
+      'const CORE_RE = ' + CORE_RE + ';',
+      'const coreKey = (' + coreKey.toString() + ');',
+      'const cmpKey = (' + cmpKey.toString() + ');',
+      PAGE.slice(a + 8, b),
+    ].join('\n');
     let h = 0x811c9dc5; // FNV-1a 32位
     for (let i = 0; i < js.length; i++) { h ^= js.charCodeAt(i); h = Math.imul(h, 0x01000193); }
     PAGE_PARTS = { head: PAGE.slice(0, a), tail: PAGE.slice(b + 9), js, src: '/app.' + (h >>> 0).toString(16).padStart(8, '0') + '.js' };
@@ -2249,15 +2256,23 @@ function cycleHtml(s){
  var prev=c.prev;if(!prev)return '';
  return '<span>上周期</span><span>'+cycleDate(prev.start,c.tz)+' ~ '+cycleDate(prev.end-1,c.tz)+' · '+(prev.available===false?'暂无可用数据':fmtBytes(prev.used)+(prev.quota?' / '+fmtBytes(prev.quota):''))+'</span>';
 }
+function coreApiDetails(d){
+ var flags=d&&d.core_apis;
+ if(!flags||typeof flags.clash_configured!=='boolean'||typeof flags.native_configured!=='boolean')return '';
+ var clash=flags.clash_configured?(d.traffic&&d.traffic.enabled?'sbagent 采集已配置':'已配置'):'未配置';
+ var native=flags.native_configured?'已配置':'未配置';
+ return 'Clash API '+clash+' · 原生 gRPC API '+native;
+}
 function cardHtml(s){
  var st=S.status[s.id],d=st&&st.data,state=serverState(st),body='';
  if(!st){body='<div class="muted small">加载中…</div>'+cycleTools(s,false)}
  else if(st.error){body='<div class="err small">'+esc(st.error)+'</div>'+cycleTools(s,false)}
  else{
-  var tr=d.traffic||{},ap=d.api||{};
+  var tr=d.traffic||{},ap=d.api||{},coreApis=coreApiDetails(d);
   body='<div class="chips"><span class="chip">内核 '+esc(d.version||'未知')+'</span><span class="chip '+(tr.enabled?'okc':'')+'">流量统计 '+(tr.enabled?'开启':'关闭')+'</span></div>'+upgradeHint(s,d)+serverMetrics(d)+cycleVisual(s,d)+
   '<details class="server-details" data-server-details="'+esc(s.id)+'"><summary data-server-details="'+esc(s.id)+'">系统与服务详情</summary><div class="kv"><span>系统</span><span>'+esc(d.os||'-')+' / '+esc(d.hostname)+'</span>'+
-  '<span>内核</span><span>sing-box '+esc(d.version||'-')+(d.active?'':' <b class="err">未运行</b>')+(needCore(d)?' <span class="chip">有新内核 '+esc(S.latest.core)+'</span>':'')+'</span>'+
+  '<span>内核</span><span>sing-box '+esc(d.version||'-')+(d.active?'':' <b class="err">未运行</b>')+(S.latest&&!S.latest.stale&&needCore(d,S.latest.core)?' <span class="chip">有新内核 '+esc(S.latest.core)+'</span>':'')+'</span>'+
+  (coreApis?'<span>内核接口配置</span><span>'+esc(coreApis)+'</span>':'')+
   '<span>版本</span><span>脚本 '+esc(d.script_version||'-')+' · agent '+esc(d.agent)+'</span>'+
   '<span>IP</span><span>'+esc(d.server_ip||'-')+'</span>'+
   '<span>入站协议</span><span>'+esc((d.inbounds||[]).map(function(i){return i.name+' :'+i.port}).join('、')||'—')+'</span>'+
@@ -2278,11 +2293,12 @@ function cardHtml(s){
  '<div class="actions">'+b('edit','编辑服务器')+b('settings','日志/流量/定时')+b('refresh','刷新')+b('restart','重启')+b('reset','重置参数','danger')+b('del','删除','danger')+'</div></details></div>';
 }
 var serverRefreshSeq={},fleetRefreshSeq=0;
-function refreshOne(id){var t0=Date.now(),s=srvById(id),seq=(serverRefreshSeq[id]||0)+1;serverRefreshSeq[id]=seq;
+function refreshOne(id, keepCycle){var t0=Date.now(),s=srvById(id),seq=(serverRefreshSeq[id]||0)+1;
+ if(!s)return Promise.resolve();serverRefreshSeq[id]=seq;
  function current(){var latest=srvById(id);return serverRefreshSeq[id]===seq&&latest&&JSON.stringify([latest.host,latest.port,latest.path,latest.cycle])===JSON.stringify([s.host,s.port,s.path,s.cycle])}
- delete S.cycles[id];
+ if(!keepCycle)delete S.cycles[id];
  return call(id,'status').then(function(d){if(!current())return;S.status[id]={data:d,ms:Date.now()-t0};scheduleRender(id);
-  if(s&&s.cycle&&s.cycle.mode!=='off')return api('/api/servers/'+id+'/cycle',{body:{}}).then(function(j){
+  if(!keepCycle&&s.cycle&&s.cycle.mode!=='off')return api('/api/servers/'+id+'/cycle',{body:{}}).then(function(j){
    if(current()){S.cycles[id]=j.data;scheduleRender(id)}
   },function(e){if(current()){S.cycles[id]={error:e.message};scheduleRender(id)}});
  },function(e){if(current()){S.status[id]={error:e.message};scheduleRender(id)}})}
@@ -2342,7 +2358,21 @@ function editServer(s,focusCycle){
 }
 // ---------- 升级 sing-box-yg（脚本 sb.sh 与 sbagent）与 sing-box 内核
 function coreOf(d){return d&&d.version?String(d.version).trim():''}
-function needCore(d,target){var L=S.latest;target=target||(L&&L.core);return !!(target&&coreOf(d)&&coreOf(d)!==target)}
+function coreOrder(current,target){
+ if(!CORE_RE.test(current||'')||!CORE_RE.test(target||''))return null;
+ return Math.sign(cmpKey(coreKey(current),coreKey(target)));
+}
+function needCore(d,target){return coreOrder(coreOf(d),target)===-1}
+function crossesCoreTemplate(current,target){
+ return CORE_RE.test(current||'')&&CORE_RE.test(target||'')&&current.startsWith('1.10.')!==target.startsWith('1.10.');
+}
+function upgradeErrorText(msg){
+ if(/未知操作/.test(msg))return 'agent 版本过旧，请在 VPS 上运行 sb 选择 7 升级脚本';
+ if(/权限不足.*\\bupgrade\\b/.test(msg))return '该服务器未允许远程升级。可在 VPS 上运行 sb → 19 → 6 选择 4';
+ if(/HTTP Error (429|502|503|504)\\b|Backend\\.max_conn reached/.test(msg))return '下载源暂时繁忙，请稍后重试。'+msg;
+ if(/下载源暂时繁忙/.test(msg))return msg+'。请稍后重试。';
+ return msg;
+}
 function scriptUpgradeComplete(d,target){return !!(d&&target&&d.agent===target.agent&&(!target.script||d.script_version===target.script))}
 function releaseNotesHtml(preset){
  var L=S.latest||{},list=preset?S.servers.filter(function(s){return preset.indexOf(s.id)>=0}):S.servers;
@@ -2354,13 +2384,13 @@ function releaseNotesHtml(preset){
  return '<details><summary>脚本更新内容 · 高于 '+esc(current)+(mixed?'（按当前范围最低版本）':'')+'</summary>'+releases.map(function(r){return '<h4>'+esc(r.version)+'</h4><pre class="link" style="white-space:pre-wrap">'+esc(r.notes.join('\\n'))+'</pre>'}).join('')+'</details>';
 }
 function upgradeDialog(preset){
- modal('检查更新 / 升级','<div id="u-latest" class="small"></div>'+
+ var dialog=modal('检查更新 / 升级','<div id="u-latest" class="small"></div>'+
  '<div class="bar" style="margin:8px 0"><span class="small">升级内容：</span><select id="u-what"><option value="script">sing-box-yg 脚本与 agent</option><option value="core">sing-box 内核：最新正式版</option><option value="corepre">sing-box 内核：最新测试版</option><option value="corever">sing-box 内核：指定版本</option><option value="both">脚本与 agent + 内核最新正式版</option></select>'+
  '<input id="u-ver" placeholder="如 1.12.10 或 1.13.0-rc.1" size="20" hidden></div>'+
  '<div class="tablewrap" style="margin:8px 0"><table><thead><tr><th><input type="checkbox" id="u-all"></th><th>服务器</th><th>当前脚本</th><th>当前agent</th><th>当前内核</th><th>状态</th></tr></thead><tbody id="u-rows"></tbody></table></div>'+
  '<div class="bar"><button class="primary" id="u-go">升级所选</button><button id="u-outdated">一键升级全部需要升级的</button><button id="u-refresh">重新检查</button><span id="u-st" class="small muted"></span></div>'+
- '<p class="small muted">脚本升级：服务器从其内置的 GitHub 仓库地址下载 sb.sh 与 sbagent.py（HTTPS），校验语法后替换并重启 agent，失败自动回滚，不影响节点。<br>内核升级：服务器从 SagerNet 官方 GitHub Releases 下载对应架构的 sing-box，确认能运行且通过当前配置的 sing-box check 后才替换，重启后不能稳定运行则自动恢复旧内核（切换期间节点会中断几秒）。面板只传递版本号，不传递任何代码或下载地址。<br>出于安全考虑，服务器默认不允许远程升级（这是仅有的会让服务器运行新代码的操作），需在VPS上 sb → 19 → 6 选择 4 单独开启；agent 1.4.0 以下不支持内核升级，需先升级脚本。</p>');
- var st={},latestError='';
+ '<p class="small muted">远程升级需在 VPS 的 sb → 19 → 6 单独授权。内核从 SagerNet 官方 Releases 下载，切换期间连接会中断。sbagent 1.4.12 起，同配置系列换核会校验并保留当前配置，跨越 1.10 兼容边界时会切换模板。降级可使用「指定版本」。</p>');
+ var st={},latestError='',running=false;
  function what(){return val('u-what')}
  function coreTarget(){var w=what(),L=S.latest||{};return w==='core'||w==='both'?L.core:w==='corepre'?L.corePre:w==='corever'?val('u-ver'):''}
  function needs(d){var w=what();if(!d)return false;if(w==='script')return needUpgrade(d);if(w==='both')return needUpgrade(d)||needCore(d,coreTarget());return needCore(d,coreTarget())}
@@ -2369,27 +2399,42 @@ function upgradeDialog(preset){
   if(w!=='corever'&&(latestError||L.stale))return '下载源版本暂未确认';
   if((w==='script'||w==='both')&&(!L.script||!L.agent))return '未取得脚本或 agent 的目标版本';
   if((w==='script'||w==='both')&&(!d.script_version||!d.agent))return 'VPS 未返回已安装的脚本或 agent 版本';
-  if(w!=='script'&&!coreTarget())return w==='corever'?'请输入目标内核版本':'未取得目标内核版本';
-  if(w!=='script'&&!coreOf(d))return 'VPS 未返回已安装的内核版本';
+  if(w!=='script'&&!CORE_RE.test(coreTarget()||''))return w==='corever'?'请输入有效的目标内核版本':'未取得目标内核版本';
+  if(w!=='script'&&coreOrder(coreOf(d),coreTarget())===null)return 'VPS 未返回可比较的内核版本';
   return '';
  }
- function rowState(s){var x=S.status[s.id];if(!x||!x.data&&!x.error)return '<span class="muted">服务器版本未知</span>';if(x.error)return '<span class="err">'+esc(x.error)+'</span>';var reason=unavailable(x.data);if(reason)return '<span class="muted">'+esc(reason)+'</span>';return needs(x.data)?'<span class="err">需要升级</span>':'<span class="okc">已是目标版本</span>'}
+ function rowState(s){
+  var x=S.status[s.id];
+  if(!x||!x.data&&!x.error)return '<span class="muted">服务器版本未知</span>';
+  if(x.error)return '<span class="err">'+esc(x.error)+'</span>';
+  var reason=unavailable(x.data);
+  if(reason)return '<span class="muted">'+esc(reason)+'</span>';
+  if(needs(x.data))return '<span class="err">需要升级</span>';
+  if(what()!=='script'&&coreOrder(coreOf(x.data),coreTarget())===1)return '<span class="muted">当前内核较新</span>';
+  return '<span class="okc">已是目标版本</span>';
+ }
  function draw(){var L=S.latest||{};
+  if(!dialog.isConnected)return;
   $('u-ver').hidden=what()!=='corever';
+  $('u-outdated').hidden=what()==='corever';
   $('u-latest').innerHTML=(L.script?(L.stale||latestError?'上次确认：':'GitHub 最新：')+'脚本 <b>'+esc(L.script)+'</b> · agent <b>'+esc(L.agent)+'</b>　sing-box 正式版 <b>'+esc(L.core||'-')+'</b> · 测试版 <b>'+esc(L.corePre||'-')+'</b>'+releaseNotesHtml(preset):'<span class="muted">尚未取得最新版本</span>')+(latestError?'<p class="err">版本检查失败：'+esc(latestError)+'</p>':L.stale?'<p class="err">当前显示上次确认的版本。'+esc(L.refreshError||'请稍后重新检查。')+'</p>':'');
-  $('u-rows').innerHTML=S.servers.map(function(s){var x=S.status[s.id],d=x&&x.data;var chk=preset?preset.indexOf(s.id)>=0:d&&!unavailable(d)&&needs(d);
+  $('u-rows').innerHTML=S.servers.map(function(s){var x=S.status[s.id],d=x&&x.data;var inScope=!preset||preset.includes(s.id);
+   var chk=inScope&&d&&!unavailable(d)&&needs(d);
+   if(what()==='script'&&preset&&inScope)chk=true;
    return '<tr><td><input type="checkbox" data-u="'+esc(s.id)+'"'+(chk?' checked':'')+'></td><td>'+esc(s.name)+(s.group?' <span class="small muted">'+esc(s.group)+'</span>':'')+'</td><td>'+esc(d?d.script_version||'-':'-')+'</td><td>'+esc(d?d.agent:'-')+'</td><td>'+esc(coreOf(d)||'-')+'</td><td id="u-s-'+esc(s.id)+'">'+(st[s.id]||rowState(s))+'</td></tr>'}).join('');
  }
- function refresh(force){var btn=$('u-refresh');btn.disabled=true;$('u-st').textContent='检查中…';st={};latestError='';return Promise.all([loadLatest(force).catch(function(e){latestError=e.message})].concat(S.servers.map(function(s){return refreshOne(s.id)}))).then(function(){if($('u-refresh')!==btn)return;btn.disabled=false;$('u-st').textContent='';draw()})}
- function errText(e){
-  var msg=e.message;
-  if(/未知操作/.test(msg))return 'agent 版本过旧，不支持此操作：请在 VPS 上运行 sb 选择 7 升级脚本';
-  if(/权限不足.*\bupgrade\b/.test(msg))return '该服务器未允许远程升级。如需开启，在 VPS 上运行 sb → 19 → 6 选择 4';
-  if(/HTTP Error (429|502|503|504)\b|Backend\.max_conn reached/.test(msg))return '下载源暂时繁忙，请稍后重试。'+msg;
-  if(/下载源暂时繁忙/.test(msg))return msg+'。请稍后重试。';
-  return msg;
+ function setBusy(disabled){
+  if(dialog.isConnected)['u-refresh','u-go','u-outdated'].forEach(function(id){$(id).disabled=disabled});
  }
- function cellOf(s){return function(h){st[s.id]=h;var el=$('u-s-'+s.id);if(el)el.innerHTML=h}}
+ function refresh(force){
+  setBusy(true);$('u-st').textContent='检查中…';st={};latestError='';
+  return Promise.all([
+   loadLatest(force).catch(function(e){latestError=e.message}),
+   parallelReads(S.servers,6,function(s){if(dialog.isConnected)return refreshOne(s.id,!!S.cycles[s.id])})
+  ]).then(function(){if(dialog.isConnected){$('u-st').textContent='';draw()}})
+    .finally(function(){setBusy(false)});
+ }
+ function cellOf(s){return function(h){st[s.id]=h;var el=dialog.isConnected&&$('u-s-'+s.id);if(el)el.innerHTML=h}}
  function scriptOne(s){
   var cell=cellOf(s);cell('升级脚本中…');
   return call(s.id,'upgrade').then(function(r){
@@ -2399,26 +2444,48 @@ function upgradeDialog(preset){
      if(scriptUpgradeComplete(d,r.to)){S.status[s.id]={data:d};cell('<span class="okc">✔ 脚本已升级到 '+esc(d.script_version)+' / agent '+esc(d.agent)+'</span>');draw();done(true)}
      else if(Date.now()-t0>90000){cell('<span class="err">重启后版本仍为 '+esc(d.agent)+'，可能已自动回滚，请在VPS上查看</span>');done(false)}else poll();
     },function(){if(Date.now()-t0>90000){cell('<span class="err">升级后无法连接，请在VPS上检查 sbagent 服务</span>');done(false)}else poll()})},3000)})()});
-  },function(e){cell('<span class="err">'+esc(errText(e))+'</span>');return false});
+  },function(e){cell('<span class="err">'+esc(upgradeErrorText(e.message))+'</span>');return false});
  }
  function coreOne(s,ver){
   var cell=cellOf(s);cell('下载并切换内核 '+esc(ver)+' 中…（约需 10~60 秒）');
   return call(s.id,'coreupgrade',{version:ver}).then(function(r){
-   cell(r.changed?'<span class="okc">✔ 内核 '+esc(r.from)+' → '+esc(r.to)+(r.active?'':'（未运行，请检查）')+'</span>':'<span class="okc">内核已是 '+esc(r.to)+'</span>');return refreshOne(s.id).then(function(){return true});
-  },function(e){cell('<span class="err">'+esc(errText(e))+'</span>');return false});
+   var result=r.changed?'内核 '+esc(r.from)+' → '+esc(r.to):'内核已是 '+esc(r.to);
+   cell('<span class="'+(r.active?'okc':'err')+'">'+result+(r.active?'':'，服务未运行')+'</span>');
+   return refreshOne(s.id).then(function(){return r.active===true});
+  },function(e){cell('<span class="err">'+esc(upgradeErrorText(e.message))+'</span>');return false});
  }
  function run(ids){
+  if(running||$('u-refresh').disabled)return;
   var list=ids.map(srvById).filter(Boolean),w=what(),ver=coreTarget();
-  if(!list.length)return toast('没有需要升级的服务器');
-  if(w!=='script'&&!/^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}(-(alpha|beta|rc)\\.\\d{1,3})?$/.test(ver||''))return toast('内核版本格式错误');
+  if(w!=='corever'&&(latestError||!S.latest||S.latest.stale))return toast('请先重新检查并确认下载源版本');
+  if(w!=='script'&&!CORE_RE.test(ver||''))return toast('内核版本格式错误');
+  if(['core','corepre','both'].includes(w))list=list.filter(function(s){var d=S.status[s.id]?.data;return d&&!unavailable(d)&&needs(d)});
+  if(!list.length)return toast('没有符合条件的服务器');
+  var coreChanges=w==='both'?list.filter(function(s){return needCore(S.status[s.id]?.data,ver)}):w==='script'?[]:list;
+  var crossing=coreChanges.some(function(s){return crossesCoreTemplate(coreOf(S.status[s.id]?.data),ver)});
+  var downgrade=w==='corever'&&coreChanges.some(function(s){return coreOrder(coreOf(S.status[s.id]?.data),ver)===1});
   var label=w==='script'?'sing-box-yg 脚本':w==='both'?'脚本与 sing-box 内核 '+ver:'sing-box 内核 '+ver;
-  if(!confirm('将 '+list.length+' 台服务器升级为：'+label+'？'+(w!=='script'?'\\n内核切换期间节点会中断几秒。':'')))return;
+  var notes=[];
+  if(w==='both')notes.push('脚本和内核分别检查，只更新需要升级的组件。');
+  if(coreChanges.length)notes.push('内核切换期间连接会中断。');
+  if(crossing)notes.push('跨越 1.10 兼容边界的服务器将切换配置模板。');
+  if(downgrade)notes.push('所选目标低于部分服务器的当前内核。');
+  if(!confirm('对 '+list.length+' 台服务器执行 '+label+' 更新？'+(notes.length?'\\n'+notes.join('\\n'):'')))return;
+  running=true;setBusy(true);
   $('u-st').textContent='升级中…';
-  var one=function(s){if(w==='script')return scriptOne(s);if(w==='both')return scriptOne(s).then(function(ok){return ok?coreOne(s,ver):false});return coreOne(s,ver)};
+  var one=function(s){
+   if(w==='script')return scriptOne(s);
+   if(w!=='both')return coreOne(s,ver);
+   var d=S.status[s.id]?.data;
+   var script=needUpgrade(d)?scriptOne(s):Promise.resolve(true);
+   return script.then(function(ok){if(!ok)return false;return needCore(S.status[s.id]?.data,ver)?coreOne(s,ver):true});
+  };
   // 分批进行，每批3台，避免同时大量下载与重启
   var chain=Promise.resolve(),res=[];
   for(var i=0;i<list.length;i+=3)(function(part){chain=chain.then(function(){return Promise.all(part.map(one)).then(function(r){res=res.concat(r)})})})(list.slice(i,i+3));
-  chain.then(function(){var ok=res.filter(Boolean).length;$('u-st').textContent='完成：成功 '+ok+' 台，失败 '+(res.length-ok)+' 台';scheduleRender()});
+  chain.then(function(){var ok=res.filter(Boolean).length;if(dialog.isConnected)$('u-st').textContent='完成：成功 '+ok+' 台，失败 '+(res.length-ok)+' 台';scheduleRender()})
+   .catch(function(e){if(dialog.isConnected)$('u-st').textContent=e.message})
+   .finally(function(){running=false;setBusy(false)});
  }
  $('u-what').addEventListener('change',function(){st={};draw()});
  $('u-ver').addEventListener('input',function(){st={};draw()});

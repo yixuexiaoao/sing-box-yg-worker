@@ -17,7 +17,7 @@ const sandbox = {
   requestAnimationFrame() {},
   setTimeout() {},
 };
-vm.runInNewContext(script.replace(/boot\(\);\s*\}\)\(\);\s*$/, 'globalThis.renderers={chart,serverMetrics,cycleVisual,cycleDate,cardHtml,updateSummary,csvCell,permissionText,refreshOne,rangeOf,loadLatest,releaseNotesHtml,scriptUpgradeComplete,exportCsv,fmtTime,localInput,readDateTime,trafficTimeRows,sortTrafficTimes,nicAvailable,serverMatches,groupNames,drawTraffic,parallelReads,renderGrid,scheduleRender,srvById,TS,S};})();'), sandbox);
+vm.runInNewContext(script.replace(/boot\(\);\s*\}\)\(\);\s*$/, 'globalThis.renderers={chart,serverMetrics,cycleVisual,cycleDate,cardHtml,updateSummary,csvCell,permissionText,refreshOne,rangeOf,loadLatest,releaseNotesHtml,scriptUpgradeComplete,exportCsv,fmtTime,localInput,readDateTime,trafficTimeRows,sortTrafficTimes,nicAvailable,serverMatches,groupNames,drawTraffic,parallelReads,renderGrid,scheduleRender,srvById,coreApiDetails,coreOrder,needCore,crossesCoreTemplate,upgradeErrorText,TS,S};})();'), sandbox);
 const { chart, serverMetrics, cycleVisual, cycleDate, cardHtml, updateSummary, csvCell, permissionText, refreshOne, rangeOf, loadLatest, releaseNotesHtml, scriptUpgradeComplete, exportCsv, fmtTime, localInput, readDateTime, TS, S } = sandbox.renderers;
 
 S.me = { settings: { tz: 'America/New_York' } };
@@ -157,6 +157,28 @@ assert.equal(scriptUpgradeComplete({ agent: '1.4.6', script_version: 'v26.11.19'
 assert.equal(scriptUpgradeComplete({ agent: '1.4.6', script_version: 'v26.11.20' }, { agent: '1.4.6', script: 'v26.11.20' }), true);
 assert.equal(scriptUpgradeComplete({ agent: '1.4.6' }, { agent: '1.4.6' }), true);
 
+const { coreApiDetails, coreOrder, needCore, crossesCoreTemplate, upgradeErrorText } = sandbox.renderers;
+assert.equal(coreOrder('1.14.5', '1.14.6'), -1);
+assert.equal(coreOrder('1.14.6', '1.14.6'), 0);
+assert.equal(coreOrder('1.15.0-alpha.2', '1.14.6'), 1);
+assert.equal(coreOrder('1.14.6-rc.10', '1.14.6'), -1);
+assert.equal(coreOrder('1.14.6-beta.9', '1.14.6-beta.10'), -1);
+assert.equal(coreOrder('1.14.6-alpha.500', '1.14.6-beta.1'), -1);
+assert.equal(coreOrder('unknown', '1.14.6'), null);
+assert.equal(needCore({ version: '1.15.0-alpha.2' }, '1.14.6'), false);
+assert.equal(needCore({ version: '1.14.5' }, '1.14.6'), true);
+assert.equal(crossesCoreTemplate('1.10.7', '1.14.6'), true);
+assert.equal(crossesCoreTemplate('1.14.6', '1.10.7'), true);
+assert.equal(crossesCoreTemplate('1.14.5', '1.14.6'), false);
+assert.match(upgradeErrorText('权限不足：此 Token 未授予 upgrade 权限'), /未允许远程升级/);
+assert.match(upgradeErrorText('HTTP Error 503: Backend.max_conn reached'), /下载源暂时繁忙/);
+assert.equal(coreApiDetails({ traffic: { enabled: true } }), '');
+assert.equal(coreApiDetails({ core_apis: { clash_configured: true, native_configured: true }, traffic: { enabled: false } }),
+  'Clash API 已配置 · 原生 gRPC API 已配置');
+assert.equal(coreApiDetails({ core_apis: { clash_configured: true, native_configured: false }, traffic: { enabled: true } }),
+  'Clash API sbagent 采集已配置 · 原生 gRPC API 未配置');
+console.log('PASS core version and channel comparisons, legacy template warnings, safe API indicators and upgrade errors');
+
 S.servers = [{ id: 'old' }, { id: 'current' }, { id: 'unknown' }];
 S.status = { old: { data: { script_version: 'v26.11.4.3', agent: '1.4.6' } }, current: { data: { script_version: 'v26.11.19' } } };
 S.latest = { releases: [
@@ -282,6 +304,12 @@ assert.equal(pending.length, 3);
 const ranges = rangeOf({ scope: 's:refresh', range: 'pcycle' });
 pending[3].resolve(Response.json({ ok: true, data: { prev: { start: 1000, end: 9000, queryEnd: 8000 } } }));
 assert.deepEqual(Array.from(await ranges), [1, 8]);
+const versionsOnly = refreshOne('refresh', true);
+pending[4].resolve(Response.json({ ok: true, data: { active: true, version: '1.14.6' } }));
+await versionsOnly;
+assert.equal(pending.length, 5);
+assert.equal(S.cycles.refresh.cur.used, 42);
+console.log('PASS version check with cached cycle uses a status request and preserves the cycle data');
 let csvUrlReleased, finishDownload, clicked = false;
 const link = { click() { clicked = true; } };
 sandbox.document.createElement = () => link;
