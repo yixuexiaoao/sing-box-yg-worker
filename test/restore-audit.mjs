@@ -61,3 +61,25 @@ do {
 } while (cursor);
 assert.deepEqual(seen, expected);
 console.log('PASS paginated audit returns all 203 matching rows once');
+
+const subscriptions = memoryKV();
+const fixtures = Array.from({ length: 20 }, (_, i) => ({ id: 'server-' + i, name: 'server-' + i }));
+await subscriptions.put('servers', JSON.stringify(fixtures));
+for (const server of fixtures) {
+  await subscriptions.put('links:' + server.id, JSON.stringify({ links: [{ name: 'vless-reality', link: 'vless://fixture@example.test:443#' + server.id }] }));
+}
+let active = 0, peak = 0;
+const read = subscriptions.get.bind(subscriptions);
+subscriptions.get = async (key) => {
+  if (!key.startsWith('links:')) return read(key);
+  active++;
+  peak = Math.max(peak, active);
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  try { return await read(key); } finally { active--; }
+};
+const lines = await mod.buildSubLines({ SBYG_KV: subscriptions }, {
+  servers: fixtures.map((s) => s.id).reverse(), protos: [], custom: [],
+});
+assert.equal(peak, 5);
+assert.deepEqual(lines, fixtures.map((s) => 'vless://fixture@example.test:443#' + s.id).reverse());
+console.log('PASS subscription cache reads use five concurrent jobs and preserve subscription order');

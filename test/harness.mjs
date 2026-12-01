@@ -67,8 +67,8 @@ export function memoryAuthState(mod, env) {
     async get(key) { return clone(values.get(key)); },
     async put(key, value) { values.set(key, clone(value)); },
     async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) values.delete(key); },
-    async list({ prefix = '', limit = Infinity } = {}) {
-      return new Map([...values].filter(([key]) => key.startsWith(prefix)).sort(([a], [b]) => a.localeCompare(b)).slice(0, limit).map(([key, value]) => [key, clone(value)]));
+    async list({ prefix = '', startAfter = '', limit = Infinity } = {}) {
+      return new Map([...values].filter(([key]) => key.startsWith(prefix) && key > startAfter).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).slice(0, limit).map(([key, value]) => [key, clone(value)]));
     },
     async setAlarm(time) { storage.alarm = time; },
     async getAlarm() { return storage.alarm || null; },
@@ -86,6 +86,7 @@ export function memoryAuthState(mod, env) {
   const object = new mod.AuthState(state, env);
   return {
     _storage: storage,
+    _alarm: async () => { storage.alarm = null; await object.alarm(); },
     idFromName(name) { return name; },
     get() { return { fetch: (url, options) => object.fetch(new Request(url, options)) }; },
   };

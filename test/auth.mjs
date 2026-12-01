@@ -84,3 +84,83 @@ for (const [settings, secret, expected] of [
 const missing = await mod.default.fetch(new Request('https://panel.example/api/pre'), { ADMIN_PASSWORD: password, SBYG_KV: memoryKV() }, fakeCtx());
 assert.equal(missing.status, 503);
 console.log('PASS AuthState migration, encrypted storage, authority, transactions and fail-closed binding');
+
+const cleanupEnv = { ADMIN_PASSWORD: password, SBYG_KV: memoryKV() };
+const cleanup = memoryAuthState(mod, cleanupEnv);
+const until = Date.now() + 900000;
+for (let i = 0; i < 128; i++) {
+  await cleanup._storage.put('fail:a' + String(i).padStart(3, '0'), { count: 1, until });
+}
+await cleanup._storage.put('fail:z-expired', { count: 1, until: Date.now() - 1 });
+await cleanup._alarm();
+assert.equal((await cleanup._storage.get('fail_cleanup')).after, 'fail:a127');
+assert.ok(await cleanup._storage.get('fail:z-expired'));
+await cleanup._alarm();
+assert.equal(await cleanup._storage.get('fail:z-expired'), undefined);
+assert.equal(await cleanup._storage.get('fail_cleanup'), undefined);
+assert.equal(await cleanup._storage.getAlarm(), until);
+assert.equal((await cleanup._storage.get('fail:a000')).count, 1);
+const emptyCleanup = memoryAuthState(mod, cleanupEnv);
+await emptyCleanup._alarm();
+assert.equal(await emptyCleanup._storage.getAlarm(), null);
+console.log('PASS failure cleanup advances beyond 128 live records, preserves live counters and stops on empty storage');
+
+const interleavedEnv = { ADMIN_PASSWORD: password, SBYG_KV: memoryKV() };
+interleavedEnv.AUTH_STATE = memoryAuthState(mod, interleavedEnv);
+for (let i = 0; i < 128; i++) {
+  await interleavedEnv.AUTH_STATE._storage.put('fail:b' + String(i).padStart(3, '0'), { count: 1, until: Date.now() - 1 });
+}
+await interleavedEnv.AUTH_STATE._alarm();
+const inserted = await interleavedEnv.AUTH_STATE.get('admin').fetch('https://auth.internal/', {
+  method: 'POST', body: JSON.stringify({ op: 'verify', key: 'fail:a-inserted', passwordCheck: true, password: 'incorrect' }),
+});
+assert.equal((await inserted.json()).ok, false);
+const newFailure = await interleavedEnv.AUTH_STATE._storage.get('fail:a-inserted');
+await interleavedEnv.AUTH_STATE._alarm();
+assert.equal(await interleavedEnv.AUTH_STATE._storage.getAlarm(), newFailure.until);
+assert.equal((await interleavedEnv.AUTH_STATE._storage.get('fail:a-inserted')).count, 1);
+console.log('PASS insertion before a running cleanup cursor keeps the next expiration alarm scheduled');
+
+const routeEnv = { ADMIN_PASSWORD: password, SBYG_KV: memoryKV() };
+const routeState = memoryAuthState(mod, routeEnv);
+const operations = [];
+routeEnv.AUTH_STATE = { idFromName: routeState.idFromName, get(id) {
+  const stub = routeState.get(id);
+  return { fetch(url, options) { operations.push(JSON.parse(options.body).op); return stub.fetch(url, options); } };
+} };
+let settingsReads = 0;
+const routeRead = routeEnv.SBYG_KV.get.bind(routeEnv.SBYG_KV);
+routeEnv.SBYG_KV.get = async (name) => { if (name === 'settings') settingsReads++; return routeRead(name); };
+async function routeRequest(path, cookie = '', body) {
+  const ctx = fakeCtx();
+  const response = await mod.default.fetch(new Request('https://panel.example' + path, {
+    method: body ? 'POST' : 'GET', headers: { cookie, 'x-sbyg': '1', 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  }), routeEnv, ctx);
+  await ctx.flush();
+  return response;
+}
+assert.equal((await routeRequest('/api/pre')).status, 200);
+const signedIn = await routeRequest('/api/login', '', { password });
+assert.equal(signedIn.status, 200);
+const cookie = signedIn.headers.get('set-cookie').split(';')[0];
+operations.length = 0;
+settingsReads = 0;
+assert.equal((await routeRequest('/api/servers', cookie)).status, 200);
+assert.deepEqual(operations, ['status']);
+assert.equal(settingsReads, 1);
+for (const rejected of ['', cookie.replace(/=\d+\./, '=1.'), cookie.slice(0, -1) + (cookie.endsWith('A') ? 'B' : 'A')]) {
+  settingsReads = 0;
+  assert.equal((await routeRequest('/api/servers', rejected)).status, 401);
+  assert.equal(settingsReads, 0);
+}
+assert.equal((await routeRequest('/api/logout-all', cookie, {})).status, 200);
+settingsReads = 0;
+assert.equal((await routeRequest('/api/servers', cookie)).status, 401);
+assert.equal(settingsReads, 0);
+assert.equal((await routeRequest('/api/pre')).status, 200);
+assert.equal((await routeRequest('/api/login', '', { password })).status, 200);
+assert.equal((await mod.default.fetch(new Request('https://panel.example/api/servers'), {
+  ADMIN_PASSWORD: password, SBYG_KV: memoryKV(),
+}, fakeCtx())).status, 503);
+console.log('PASS authenticated routes share one authoritative status read, reject invalid/revoked sessions before settings reads and retain public API contracts');

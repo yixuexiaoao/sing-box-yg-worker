@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.6.11';
+const VERSION = '1.6.12';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -71,13 +71,13 @@ async function route(request, env, ctx) {
     if (request.headers.get('x-sbyg') !== '1' || (origin && origin !== url.origin)) throw httpError(403, 'forbidden');
   }
   const who = { ip: clientIp(request), cc: (request.cf && request.cf.country) || '', ua: (request.headers.get('user-agent') || '').slice(0, 100) };
-  // 设置与会话校验各需读取一次 KV：并行进行
-  const [settings, authed] = await Promise.all([getSettings(env), checkSession(request, env)]);
-
+  const auth = await authState(env, { op: 'status' });
+  const publicApi = p === '/api/pre' || (m === 'POST' && (p === '/api/login' || p === '/api/logout'));
+  if (!publicApi && !(await checkSession(request, env, auth))) throw httpError(401, '未登录或登录已过期');
+  if (p === '/api/logout' && m === 'POST') return json({ ok: true }, 200, { 'set-cookie': COOKIE + '=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0' });
+  const settings = await getSettings(env, auth);
   if (p === '/api/pre') return json({ ok: true, title: settings.title, totp: !!settings.totp });
   if (p === '/api/login' && m === 'POST') return login(request, env, ctx, who, settings);
-  if (p === '/api/logout' && m === 'POST') return json({ ok: true }, 200, { 'set-cookie': COOKIE + '=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0' });
-  if (!authed) throw httpError(401, '未登录或登录已过期');
 
   const note = (kind, act, extra) => logEvent(env, ctx, settings, who, kind, act, extra);
 
@@ -315,7 +315,7 @@ async function mapLimit(items, limit, fn) {
 }
 
 // ------------------------------------------------------------------ 设置
-async function getSettings(env) {
+async function getSettings(env, auth) {
   const s = await kvJson(env, 'settings', {});
   const out = { ...DEFAULT_SETTINGS, ...s };
   out.tg = { ...DEFAULT_SETTINGS.tg, ...(s.tg || {}) };
@@ -323,7 +323,7 @@ async function getSettings(env) {
   try { out.tg.token = await decSecret(env, out.tg.token); } catch (e) { out._tgEnc = out.tg.token; out.tg.token = ''; out._secretErr = e.message; }
   out.tg.events = { ...DEFAULT_SETTINGS.tg.events, ...((s.tg && s.tg.events) || {}) };
   out.monitor = { ...DEFAULT_SETTINGS.monitor, ...(s.monitor || {}) };
-  out.totp = (await authState(env, { op: 'status' })).totp;
+  out.totp = (auth || await authState(env, { op: 'status' })).totp;
   return out;
 }
 
@@ -636,7 +636,13 @@ export class AuthState {
       if (ok) auth.used = counter;
     }
     if (!stored || !ok) {
-      await tx.put(body.key, { count: failures + (ok ? 0 : 1), until: now + 900000 });
+      const until = now + 900000;
+      await tx.put(body.key, { count: failures + (ok ? 0 : 1), until });
+      const cleanup = await tx.get('fail_cleanup');
+      if (cleanup) {
+        cleanup.next = cleanup.next ? Math.min(cleanup.next, until) : until;
+        await tx.put('fail_cleanup', cleanup);
+      }
       if (!(await this.state.storage.getAlarm())) await this.state.storage.setAlarm(now + 900000);
     }
     if (!ok) return { ok: false, error: passwordGood ? '二次验证码错误或已使用' : '密码错误' };
@@ -658,10 +664,23 @@ export class AuthState {
 
   async alarm() {
     await this.state.blockConcurrencyWhile(async () => {
-      const entries = await this.state.storage.list({ prefix: 'fail:', limit: 128 });
-      const expired = [...entries].filter(([, value]) => value.until <= Date.now()).map(([key]) => key);
+      const now = Date.now();
+      const progress = await this.state.storage.get('fail_cleanup') || { after: '', next: 0 };
+      const entries = await this.state.storage.list({ prefix: 'fail:', startAfter: progress.after, limit: 128 });
+      const expired = [];
+      for (const [key, value] of entries) {
+        if (value.until <= now) expired.push(key);
+        else progress.next = progress.next ? Math.min(progress.next, value.until) : value.until;
+        progress.after = key;
+      }
       if (expired.length) await this.state.storage.delete(expired);
-      if (entries.size === 128 || entries.size > expired.length) await this.state.storage.setAlarm(Date.now() + (expired.length ? 1000 : 900000));
+      if (entries.size === 128) {
+        await this.state.storage.put('fail_cleanup', progress);
+        await this.state.storage.setAlarm(now + 1000);
+      } else {
+        await this.state.storage.delete('fail_cleanup');
+        if (progress.next) await this.state.storage.setAlarm(Math.max(now + 1000, progress.next));
+      }
     });
   }
 }
@@ -692,10 +711,10 @@ async function login(request, env, ctx, who, settings) {
   return json({ ok: true }, 200, { 'set-cookie': COOKIE + '=' + exp + '.' + ver + '.' + sig + '; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=' + ttl });
 }
 
-async function checkSession(request, env) {
+async function checkSession(request, env, auth) {
   const m = (request.headers.get('cookie') || '').match(new RegExp('(?:^|;\\s*)' + COOKIE + '=(\\d+)\\.(\\d+)\\.([A-Za-z0-9_-]{43})(?=\\s*(?:;|$))'));
   if (!m || parseInt(m[1], 10) < Date.now() / 1000) return false;
-  if (m[2] !== (await authState(env, { op: 'status' })).version) return false;
+  if (m[2] !== auth.version) return false;
   let sig;
   try {
     sig = b64urlDecode(m[3]);
@@ -1429,6 +1448,7 @@ async function subsView(env, origin) {
 // 节点键 = 服务器ID|链接类型（如 vless-reality），重置参数后不变，因此自定义名称在重置后依然有效
 export async function buildSubLines(env, sub) {
   const servers = await getServers(env, false);
+  const byId = new Map(servers.map((s) => [s.id, s]));
   const names = sub.names || {};
   const exclude = new Set(sub.exclude || []);
   const used = new Set();
@@ -1442,13 +1462,13 @@ export async function buildSubLines(env, sub) {
     else lines.push(link);
   };
   // 各服务器的节点缓存并行读取（缺缓存的并行向服务器获取），再按订阅中的顺序输出
-  const caches = await Promise.all(sub.servers.map(async (id) => {
-    const srv = servers.find((s) => s.id === id);
+  const caches = await mapLimit(sub.servers, 5, async (id) => {
+    const srv = byId.get(id);
     if (!srv) return null;
     const cache = await kvJson(env, 'links:' + id, null);
     // 只有缓存缺失、需要向服务器获取时才解密该服务器的 Token
     return [srv, cache || await refreshLinks(env, await openToken(env, srv)).catch(() => null)];
-  }));
+  });
   for (const item of caches) {
     if (!item || !item[1]) continue;
     const [srv, cache] = item, id = srv.id;
