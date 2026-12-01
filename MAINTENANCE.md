@@ -32,6 +32,8 @@
 
 ## 联动和发版
 
+- 登录后可从服务器详情打开接入诊断，从订阅列表预览节点，从「导入/导出」预览配置差异，从「检查更新」重开升级记录。接入诊断运行 `node test/diagnostics.mjs`；导入、预览及升级记录分别运行 `node test/restore-audit.mjs` 和 `node test/upgrades.mjs`。本地测试使用临时配置。
+
 - 查询链路在 `latestVersions` 和 `fetchLatest`，界面在 `upgradeDialog`。更新记录依赖 VPS `version` 的段落标题。修改段落格式时同时验证 VPS 菜单和 Worker 对旧数据、混合服务器版本及缓存迁移的处理。
 - 协议和权限与 VPS 的 `sbagent.py` 配套。改动作时检查两端的 `ACTIONS`、Worker 的 `READ_ACTIONS`、审计名及服务器端权限表。
 - 改动后运行 `node --check src/worker.js`、`node test/charts.mjs` 和 `node test/e2e.mjs <sbagent.py 路径> <测试 SB_DIR>`。端到端测试会修改测试文件，使用临时配置目录。界面改动使用本地预览或模拟数据走一遍用户操作流程。

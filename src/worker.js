@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.6.12';
+const VERSION = '1.7.0';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -127,6 +127,16 @@ async function route(request, env, ctx) {
     note('panel', '导入配置', { ok: true, msg: JSON.stringify(r) });
     return json({ ok: true, data: r });
   }
+  if (p === '/api/import/preview' && m === 'POST') {
+    const plan = await planImport(env, (await readJson(request)) || {});
+    return json({ ok: true, data: plan.view });
+  }
+  if (p === '/api/import/confirm' && m === 'POST') {
+    const body = (await readJson(request)) || {};
+    const { replayed, ...result } = await confirmImport(env, { data: body.data, selected: body.selected, previewHash: body.previewHash });
+    if (!replayed && (result.added || result.updated || result.subs)) note('panel', '导入配置', { ok: true, msg: JSON.stringify(result) });
+    return json({ ok: true, data: result });
+  }
   if (p === '/api/servers/group' && m === 'POST') {
     const body = (await readJson(request)) || {};
     const group = String(body.group || '').trim().slice(0, 32);
@@ -154,7 +164,11 @@ async function route(request, env, ctx) {
     const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 200);
     return json({ ok: true, data: await subNodes(env, ids) });
   }
-  let mm = p.match(/^\/api\/servers\/([\w-]+)\/cycle$/);
+  let mm = p.match(/^\/api\/servers\/([\w-]+)\/diagnose$/);
+  if (mm && m === 'POST') {
+    return json({ ok: true, data: await diagnoseServer(await getServer(env, mm[1])) });
+  }
+  mm = p.match(/^\/api\/servers\/([\w-]+)\/cycle$/);
   if (mm && m === 'POST') {
     return json({ ok: true, data: await serverCycle(await getServer(env, mm[1]), settings, Date.now()) });
   }
@@ -210,6 +224,14 @@ async function route(request, env, ctx) {
     note('panel', '重置全部订阅链接', { ok: true, msg: subs.length + ' 个' });
     return json({ ok: true, data: await subsView(env, url.origin) });
   }
+  mm = p.match(/^\/api\/subs\/([\w-]+)\/preview$/);
+  if (mm && m === 'POST') {
+    const sub = (await getSubs(env)).find((s) => s.id === mm[1]);
+    if (!sub) throw httpError(404, '订阅不存在');
+    const lines = await buildSubLines(env, sub);
+    note('panel', '预览订阅', { ok: true, msg: sub.name, notify: false });
+    return json({ ok: true, data: { lines, enabled: sub.enabled !== false, expired: !!(sub.expires && Date.now() > sub.expires), expires: sub.expires || 0 } });
+  }
   mm = p.match(/^\/api\/subs\/([\w-]+)(\/rotate)?$/);
   if (mm) {
     const subs = await getSubs(env);
@@ -232,6 +254,19 @@ async function route(request, env, ctx) {
   }
 
   if (p === '/api/audit' && m === 'GET') return json({ ok: true, data: await listAudit(env, url.searchParams) });
+  if (p === '/api/upgrades' && m === 'GET') return json({ ok: true, data: await upgradeLedger(env, { op: 'list' }) });
+  if (p === '/api/upgrades' && m === 'POST') {
+    const batch = await createUpgradeBatch(env, await readJson(request, 32768));
+    return json({ ok: true, data: batch });
+  }
+  const history = p.match(/^\/api\/upgrades\/([a-f0-9-]{36})(?:\/([\w-]+))?$/);
+  if (history && m === 'GET' && !history[2]) {
+    return json({ ok: true, data: await upgradeLedger(env, { op: 'detail', id: history[1] }) });
+  }
+  if (history && m === 'POST' && history[2]) {
+    const result = await recordedUpgrade(env, history[1], history[2], await readJson(request, 1024), note);
+    return json({ ok: true, data: result });
+  }
   if (p === '/api/audit/purge' && m === 'POST') {
     const body = (await readJson(request)) || {};
     await requireTotp(env, settings, body.code, '删除审计日志', note, who);
@@ -406,7 +441,7 @@ function logEvent(env, ctx, settings, who, kind, act, extra = {}) {
   const ttl = Math.max(60, settings.auditDays * 86400);
   const work = [env.SBYG_KV.put(auditKey(ts), '', { metadata: meta, expirationTtl: ttl })];
   const ev = kind === 'login' ? (meta.ok ? 'login_ok' : 'login_fail') : kind === 'op' ? 'ops' : kind === 'panel' ? 'panel' : '';
-  if (ev) {
+  if (ev && extra.notify !== false) {
     const icon = meta.ok ? (kind === 'login' ? '🔑' : '🔧') : '⚠️';
     work.push(tgEvent(settings, ev, icon + ' ' + (kind === 'login' ? '面板登录' : '操作') + '：' + meta.a + (meta.s ? '\n服务器：' + meta.s : '') +
       '\n结果：' + (meta.ok ? '成功' : '失败') + (meta.m ? '（' + meta.m + '）' : '') + '\nIP：' + who.ip + (who.cc ? ' ' + who.cc : '')));
@@ -474,6 +509,181 @@ async function listAudit(env, q) {
   return { items, cursor: cursor || null };
 }
 
+// 升级记录使用现有 SQLite 绑定的独立对象。事务只处理状态，网络请求在事务外执行。
+const UPGRADE_PAGE = 25;
+const UPGRADE_HISTORY_LIMIT = 20;
+const UPGRADE_RECHECK_MS = 7 * 60000; // 5 分钟下载请求及 agent 重启核对窗口
+const RELEASE_NUMBER = /^v?\d{1,4}(?:\.\d{1,4}){1,3}$/;
+
+async function upgradeLedger(env, body) {
+  const ns = env.AUTH_STATE;
+  const stub = ns.get(ns.idFromName('upgrade-history-v1'));
+  const res = await stub.fetch('https://state.internal/upgrade-history', { method: 'POST', body: JSON.stringify(body) });
+  if (!res.ok) throw httpError(503, '升级记录暂不可用');
+  const result = await res.json();
+  if (result.status) throw httpError(result.status, result.error);
+  return result;
+}
+
+async function updateUpgradeLedger(tx, b) {
+  const key = 'batch:' + b.id;
+  if (b.op === 'list' || b.op === 'create') {
+    const recent = await tx.get('recent') || [];
+    if (b.op === 'list') return recent;
+    await tx.put(key, b.header);
+    for (let i = 0; i < b.rows.length; i += UPGRADE_PAGE) {
+      await tx.put(key + ':' + i / UPGRADE_PAGE, b.rows.slice(i, i + UPGRADE_PAGE));
+    }
+    const { ids, ...summary } = b.header;
+    recent.unshift({ ...summary, count: ids.length });
+    if (recent.length > UPGRADE_HISTORY_LIMIT) {
+      let index = recent.length - 1;
+      while (index > 0) {
+        const candidate = await tx.get('batch:' + recent[index].id);
+        if (!candidate || !(candidate.keepUntil > Date.now())) break;
+        index--;
+      }
+      if (index === 0) throw httpError(429, '现有升级批次正在执行，请稍后创建新批次');
+      const [old] = recent.splice(index, 1);
+      const prefix = 'batch:' + old.id;
+      await tx.delete([prefix, ...Array.from({ length: Math.ceil(old.count / UPGRADE_PAGE) }, (_, i) => prefix + ':' + i)]);
+    }
+    await tx.put('recent', recent);
+    return { ...summary, rows: b.rows.map(publicUpgradeRow) };
+  }
+  const header = await tx.get(key);
+  if (!header) throw httpError(404, '找不到这批升级记录');
+  const { ids, keepUntil, ...summary } = header;
+  if (b.op === 'detail') {
+    const pages = await Promise.all(Array.from({ length: Math.ceil(ids.length / UPGRADE_PAGE) }, (_, i) => tx.get(key + ':' + i)));
+    return { ...summary, rows: pages.flat().map(publicUpgradeRow) };
+  }
+  const index = ids.indexOf(b.sid);
+  if (index < 0) throw httpError(404, '该服务器不在这批升级中');
+  const pageKey = key + ':' + Math.floor(index / UPGRADE_PAGE);
+  const page = await tx.get(pageKey);
+  const row = page[index % UPGRADE_PAGE];
+  if (b.op === 'item') return { batch: summary, row };
+  if (!['script', 'core'].includes(b.step) || !row[b.step]) throw httpError(400, '升级步骤无效');
+  if (b.op === 'observe') {
+    if (row[b.step].rev === b.rev && row[b.step].state !== 'done') {
+      Object.assign(row[b.step], b.observation);
+      await tx.put(pageKey, page);
+    }
+    return publicUpgradeRow(row);
+  }
+  if (b.op !== 'update') throw httpError(400, '升级操作无效');
+  if (row[b.step].rev !== b.rev) throw httpError(409, '该步骤状态已变更，请重新核对');
+  row[b.step] = { ...row[b.step], ...b.change, rev: b.rev + 1 };
+  if (b.change.state === 'sending') await tx.put(key, { ...header, keepUntil: b.change.sent + UPGRADE_RECHECK_MS });
+  await tx.put(pageKey, page);
+  return publicUpgradeRow(row);
+}
+
+function publicUpgradeRow({ endpoint, ...row }) { return row; }
+
+async function upgradeEndpoint(srv) {
+  return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(JSON.stringify([srv.host, srv.port, srv.path || '/api'])))));
+}
+
+async function createUpgradeBatch(env, input) {
+  if (!input || !['script', 'both', 'core', 'corepre', 'corever'].includes(input.kind) ||
+      !Array.isArray(input.ids) || !input.ids.length || input.ids.length > 200) throw httpError(400, '升级计划无效');
+  const script = ['script', 'both'].includes(input.kind);
+  const core = input.kind !== 'script';
+  if ((script && (![input.script, input.agent].every(v => typeof v === 'string' && RELEASE_NUMBER.test(v)))) ||
+      (core && (typeof input.core !== 'string' || !CORE_RE.test(input.core)))) throw httpError(400, '请重新检查目标版本');
+  const servers = new Map((await getServers(env, false)).map(s => [s.id, s]));
+  const ids = [...new Set(input.ids)];
+  const rows = await Promise.all(ids.map(async id => {
+    const s = servers.get(id);
+    if (!s) throw httpError(400, '升级计划中有已删除的服务器');
+    const row = { id, name: s.name, endpoint: await upgradeEndpoint(s) };
+    if (script) row.script = { state: 'pending', rev: 0 };
+    if (core) row.core = { state: 'pending', rev: 0 };
+    return row;
+  }));
+  const id = crypto.randomUUID();
+  const header = { id, created: Date.now(), kind: input.kind, script: script ? input.script : '',
+    agent: script ? input.agent : '', core: core ? input.core : '', ids };
+  return upgradeLedger(env, { op: 'create', id, rows, header });
+}
+
+function upgradeReached(batch, step, part, status) {
+  if (step === 'core') {
+    if (!CORE_RE.test(status.version || '')) throw httpError(409, '无法核对 VPS 的内核版本');
+    const cmp = cmpKey(coreKey(status.version), coreKey(batch.core));
+    return !!status.active && (cmp === 0 || (batch.kind !== 'corever' && cmp > 0));
+  }
+  const installed = [status.script_version, status.agent];
+  if (!installed.every(v => typeof v === 'string' && RELEASE_NUMBER.test(v))) throw httpError(409, '无法核对 VPS 的脚本或 agent 版本');
+  const targets = [part.targetScript || batch.script, part.targetAgent || batch.agent];
+  const numbers = v => v.replace(/^v/, '').split('.').map(Number);
+  return installed.every((v, i) => cmpKey(numbers(v), numbers(targets[i])) >= 0);
+}
+
+export async function recordedUpgrade(env, id, sid, body, note, remote = callAgent) {
+  const { step, mode } = body || {};
+  if (!['script', 'core'].includes(step) || !['run', 'check', 'retry'].includes(mode)) throw httpError(400, '升级操作无效');
+  const { batch, row } = await upgradeLedger(env, { op: 'item', id, sid });
+  const part = row[step];
+  if (!part) throw httpError(400, '该组件不在升级计划中');
+  if (part.state === 'done') return publicUpgradeRow(row);
+  if (step === 'core' && row.script && row.script.state !== 'done' && mode !== 'check') throw httpError(409, '请先核对脚本与 agent 的升级结果');
+  const srv = await getServer(env, sid);
+  if (row.endpoint !== await upgradeEndpoint(srv)) throw httpError(409, '服务器对接地址已变更，请创建新的升级计划');
+  const save = (rev, change) => upgradeLedger(env, { op: 'update', id, sid, step, rev, change });
+  const live = await remote(srv, 'status', {}, 15000);
+  const reached = upgradeReached(batch, step, part, live);
+  const observation = { checked: Date.now(), installed: step === 'core' ? live.version : live.script_version + ' / ' + live.agent };
+  if (reached) return save(part.rev, { state: 'done', ...observation, hint: '' });
+  if (mode === 'check') return upgradeLedger(env, { op: 'observe', id, sid, step, rev: part.rev, observation });
+  if (mode === 'run' && part.state !== 'pending') throw httpError(409, '已发出此步骤，请先核对记录');
+  if (['sending', 'checking', 'unknown'].includes(part.state) && Date.now() - part.sent < UPGRADE_RECHECK_MS) {
+    throw httpError(409, '前一次升级仍可能在执行，请稍后核对版本');
+  }
+  if (step === 'core' && !live.active && upgradeReached(batch, step, part, { ...live, active: true })) {
+    throw httpError(409, '已安装目标或较新内核，但服务未运行，请先在 VPS 检查服务');
+  }
+  if (!Array.isArray(live.api?.perms) || !live.api.perms.includes('upgrade')) throw httpError(403, '权限不足，请在 VPS 的 sb → 19 中检查升级权限');
+  // 多个网页同时请求同一步骤时，只有成功登记本次发送的一方能调用升级 API。
+  const claimed = await save(part.rev, { state: 'sending', sent: Date.now(), ...observation, hint: '' });
+  const rev = claimed[step].rev;
+  const action = step === 'core' ? 'coreupgrade' : 'upgrade';
+  let change;
+  let authenticated = false;
+  try {
+    const result = await remote(srv, action, step === 'core' ? { version: batch.core } : {}, 300000, undefined,
+      event => { if (event === 'authenticated') authenticated = true; });
+    if (step === 'core') change = { state: result.active && result.to === batch.core ? 'done' : 'checking',
+      installed: CORE_RE.test(result.to || '') ? result.to : observation.installed, checked: Date.now() };
+    else {
+      change = { state: 'checking' };
+      if (RELEASE_NUMBER.test(result.to?.agent || '') && RELEASE_NUMBER.test(result.to?.script || '')) {
+        change.targetAgent = result.to.agent;
+        change.targetScript = result.to.script;
+      }
+    }
+    note('op', ACTION_NAMES[action], { srv: srv.name, ok: true, msg: '升级批次 ' + id });
+  } catch (error) {
+    const rolledBack = authenticated && /已恢复为|已回滚/.test(error.message) && !/回滚失败|恢复.*失败，备份/.test(error.message);
+    change = { state: rolledBack ? 'rollback' : authenticated ? 'failed' : 'unknown' };
+    if (authenticated) {
+      if (/权限不足/.test(error.message)) change.hint = '请核对 VPS 的升级权限';
+      else if (/下载|HTTP 4|HTTP 5/.test(error.message)) change.hint = '请检查 VPS 到下载源的连接';
+      else if (/配置|校验/.test(error.message)) change.hint = '请在 VPS 检查活动配置与目标内核是否兼容';
+      else change.hint = '请在 VPS 查看服务日志';
+    }
+    note('op', ACTION_NAMES[action], { srv: srv.name, ok: false, msg: '升级批次 ' + id + ' · ' + change.state });
+  }
+  try { return await save(rev, change); }
+  catch (e) {
+    if (e.status !== 409) throw e;
+    // 并发的只读版本核对可能已确认完成，晚到的响应应沿用最新记录。
+    return publicUpgradeRow((await upgradeLedger(env, { op: 'item', id, sid })).row);
+  }
+}
+
 function auditPosition(value) {
   if (!value || !value.startsWith('a1.')) return { cursor: value || undefined, after: '' };
   try {
@@ -537,6 +747,62 @@ async function authState(env, body) {
   return result;
 }
 
+async function confirmImport(env, body) {
+  const stub = env.AUTH_STATE.get(env.AUTH_STATE.idFromName('import-confirm-v1'));
+  const response = await stub.fetch('https://state.internal/import-confirm', { method: 'POST', body: JSON.stringify(body) });
+  if (!response.ok) throw httpError(503, '导入确认服务暂不可用，请重新预览差异');
+  const result = await response.json();
+  if (result.status) throw httpError(result.status, result.error);
+  return result;
+}
+
+const IMPORT_PREVIEW_LIFETIME = 86400000;
+
+async function applyImport(env, storage, body) {
+  const selection = Array.isArray(body.selected) ? [...new Set(body.selected.map(String))].sort() : null;
+  const requestHash = b64url(await crypto.subtle.sign('HMAC', await sessionKey(env), enc.encode(JSON.stringify([body.data, selection]))));
+  if (typeof body.previewHash !== 'string' || !/^[a-f0-9]{32}\.[A-Za-z0-9_-]{43}$/.test(body.previewHash)) throw httpError(409, '预览凭据无效，请重新预览差异');
+  const now = Date.now();
+  const issued = parseInt(body.previewHash.slice(0, 12), 16);
+  if (issued < now - IMPORT_PREVIEW_LIFETIME || issued > now + 30000) throw httpError(409, '导入预览已失效，请重新预览差异');
+  const key = 'confirmation:' + body.previewHash;
+  const previous = await storage.get(key);
+  if (previous) {
+    if (previous.requestHash !== requestHash) throw httpError(409, '导入内容或选择已变化，请重新预览后确认');
+    if (previous.state === 'done') return { ...previous.result, replayed: true };
+    throw httpError(409, '此前导入可能部分生效，请重新预览当前差异后继续导入');
+  }
+  const plan = await planImport(env, body, body.previewHash.slice(0, 32));
+  if (body.previewHash !== plan.view.previewHash) throw httpError(409, '配置或导入选择已变化，请重新预览后确认');
+  const expiredBefore = 'confirmation:' + (now - IMPORT_PREVIEW_LIFETIME).toString(16).padStart(12, '0');
+  const prior = await storage.list({ prefix: 'confirmation:', limit: 32 });
+  const expired = [...prior.keys()].filter(k => k < expiredBefore);
+  if (expired.length) await storage.delete(expired);
+  const result = { added: plan.view.added, updated: plan.view.updated, subs: plan.view.subs, skipped: plan.view.skipped };
+  const record = { requestHash, result, state: 'applying', phase: 'prepared', created: Date.now() };
+  await storage.put(key, record);
+  try {
+    if (result.added || result.updated) {
+      await putServers(env, plan.servers);
+      record.phase = 'servers';
+      await storage.put(key, record);
+    }
+    if (result.subs) {
+      await env.SBYG_KV.put('subs', JSON.stringify(plan.subs));
+      record.phase = 'subs';
+    }
+    record.state = 'done';
+    await storage.put(key, record);
+    return result;
+  } catch (_) {
+    record.state = 'partial';
+    await storage.put(key, record);
+    throw httpError(409, record.phase === 'servers'
+      ? '服务器配置已写入，后续导入未完成，请重新预览当前差异后继续导入'
+      : '导入写入未完成，结果可能部分生效，请重新预览当前差异后继续导入');
+  }
+}
+
 // 单例权威安全状态，KV 仅用于首次迁移。
 export class AuthState {
   constructor(state, env) { this.state = state; this.env = env; }
@@ -544,6 +810,16 @@ export class AuthState {
   async fetch(request) {
     try {
       const body = await request.json();
+      if (new URL(request.url).pathname === '/upgrade-history') {
+        const result = await this.state.blockConcurrencyWhile(() => this.state.storage.transaction((tx) => updateUpgradeLedger(tx, body)));
+        return json(result);
+      }
+      if (new URL(request.url).pathname === '/import-confirm') {
+        return await this.state.blockConcurrencyWhile(async () => {
+          try { return json(await applyImport(this.env, this.state.storage, body)); }
+          catch (e) { return json({ status: e.status || 503, error: e.status ? e.message : '导入状态暂不可用，请重新预览差异' }); }
+        });
+      }
       return await this.state.blockConcurrencyWhile(async () => {
         let existing = await this.state.storage.get('auth');
         if (!existing) {
@@ -1029,14 +1305,18 @@ export function cyclePeriods(cycle, nowMs, tz) {
   return { cur: [at(start), at(start + L)], prev: [at(start - L), at(start)] };
 }
 
-function cycleUsage(d, cycle) {
-  const useNic = cycle.source !== 'proxy' && d.nic && d.nic.since && (!d.range || d.nic.since < d.range[1]);
-  const up = useNic ? d.nic.tx : d.total.up;
-  const down = useNic ? d.nic.rx : d.total.down;
+export function cycleUsage(d, cycle) {
+  const nicAvailable = !!d.nic && (Number.isFinite(d.nic.sampled) ? d.nic.sampled > 0
+    : !!d.nic.since && (!d.range || d.nic.since < d.range[1]));
+  const proxyAvailable = !!d.total && (!Number.isFinite(d.total.sampled) || d.total.sampled > 0);
+  const useNic = cycle.source !== 'proxy' && nicAvailable;
+  const available = useNic || proxyAvailable;
+  const up = available ? (useNic ? d.nic.tx : d.total.up) : 0;
+  const down = available ? (useNic ? d.nic.rx : d.total.down) : 0;
   const used = cycle.count === 'up' ? up : cycle.count === 'down' ? down : cycle.count === 'max' ? Math.max(up, down) : up + down;
   const since = (d.nic && d.nic.since) || '';
   const partial = !!(useNic && d.range?.[0] && since > d.range[0]);
-  return { up, down, used, source: useNic ? 'nic' : 'proxy', since, partial };
+  return { up, down, used, source: useNic ? 'nic' : 'proxy', since, partial, available };
 }
 
 async function serverCycle(srv, settings, now) {
@@ -1051,8 +1331,9 @@ async function serverCycle(srv, settings, now) {
     const d = queryEnd / 1000 > queryStart
       ? await callAgent(srv, 'traffic', { start: queryStart, end: queryEnd / 1000, group: 'day', limit: 400 }, 30000)
       : null;
-    const available = !!d && (!Array.isArray(d.range) || d.range.length > 0);
-    const u = available ? cycleUsage(d, c) : { up: 0, down: 0, used: 0, source: c.source, since: '' };
+    const u = d && (!Array.isArray(d.range) || d.range.length > 0)
+      ? cycleUsage(d, c) : { up: 0, down: 0, used: 0, source: c.source, since: '', available: false };
+    const available = u.available;
     return { range: { ...u, start, end, queryEnd, available, quota, pct: quota && available ? Math.round((u.used / quota) * 1000) / 10 : null }, days: d?.rows || [] };
   };
   const [cur, prev] = await Promise.all([pack(p.cur, false), pack(p.prev, true)]);
@@ -1142,6 +1423,105 @@ async function importData(env, data) {
     await env.SBYG_KV.put('subs', JSON.stringify(cur));
   }
   return { added, updated, subs };
+}
+
+function importChanges(before, after, fields) {
+  return fields.flatMap(([key, field]) => {
+    const previous = before && before[key];
+    const next = after[key];
+    if (JSON.stringify(previous) === JSON.stringify(next)) return [];
+    if (key === 'token') return [{ field, before: before ? '已设置' : '未设置', after: '已变化' }];
+    const display = (value) => value === undefined || value === null || value === '' ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+    return [{ field, before: display(previous), after: display(next) }];
+  });
+}
+
+async function planImport(env, body, previewId = Date.now().toString(16).padStart(12, '0') + randHex(10)) {
+  const data = body.data;
+  const input = Array.isArray(data) ? data : data && Array.isArray(data.servers) ? data.servers : [data];
+  const incomingSubs = data && Array.isArray(data.subs) ? data.subs : [];
+  const [rawServers, rawSubs] = await Promise.all([env.SBYG_KV.get('servers'), env.SBYG_KV.get('subs')]);
+  const servers = JSON.parse(rawServers || '[]');
+  const subs = JSON.parse(rawSubs || '[]');
+  for (const server of servers) await openToken(env, server);
+  const chosen = Array.isArray(body.selected) ? new Set(body.selected.map(String)) : null;
+  const selected = [];
+  const items = [];
+  const restoredIds = new Map();
+  const seenServers = new Set();
+  const fields = [['name', '名称'], ['host', '地址'], ['port', '端口'], ['path', 'API 路径'], ['group', '分组'], ['note', '备注'], ['cycle', '流量周期'], ['token', 'Token']];
+  for (const [index, raw] of input.slice(0, 200).entries()) {
+    const key = 'server:' + index;
+    const item = { key, kind: 'server', name: raw && typeof raw.name === 'string' ? raw.name.slice(0, 64) : '服务器 ' + (index + 1), action: 'skip', reason: '', changes: [], canSelect: false, selected: !chosen || chosen.has(key) };
+    if (item.selected) selected.push(key);
+    items.push(item);
+    let value;
+    try {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error();
+      value = validServer(raw);
+      if (raw.cycle !== undefined) value.cycle = validCycle(raw.cycle);
+    } catch (_) { item.reason = '服务器参数无效'; continue; }
+    const token = String(raw.token || '').trim();
+    if (token.length < 16) { item.reason = 'Token 缺失或长度不足'; continue; }
+    const endpoint = value.host + ':' + value.port;
+    if (seenServers.has(endpoint)) { item.reason = '备份中地址与端口重复'; continue; }
+    seenServers.add(endpoint);
+    const existing = servers.findIndex((s) => s.host === value.host && s.port === value.port);
+    const previous = existing >= 0 ? servers[existing] : null;
+    const next = previous ? { ...previous, ...value, token } : { id: crypto.randomUUID().slice(0, 8), ...value, token, created: Date.now() };
+    item.changes = importChanges(previous, next, fields);
+    item.canSelect = true;
+    if (previous && raw.id) restoredIds.set(String(raw.id), previous.id);
+    if (!item.selected) { item.reason = '保留当前配置'; continue; }
+    if (!item.changes.length) { item.reason = '配置相同'; continue; }
+    item.action = previous ? 'update' : 'add';
+    if (previous) servers[existing] = next;
+    else servers.push(next);
+    if (raw.id) restoredIds.set(String(raw.id), next.id);
+  }
+  if (input.length > 200) items.push({ key: 'server:limit', kind: 'server', name: '其余 ' + (input.length - 200) + ' 台服务器', action: 'skip', reason: '单次最多导入 200 台服务器', changes: [], canSelect: false });
+  const serverIds = new Set(servers.map((s) => s.id));
+  for (const [index, raw] of incomingSubs.slice(0, 100).entries()) {
+    const key = 'sub:' + index;
+    const item = { key, kind: 'sub', name: raw && typeof raw.name === 'string' ? raw.name.slice(0, 40) : '订阅 ' + (index + 1), action: 'skip', reason: '', changes: [], canSelect: false, selected: !chosen || chosen.has(key) };
+    if (item.selected) selected.push(key);
+    items.push(item);
+    let value;
+    try { value = cleanSub(raw); } catch (_) { item.reason = '订阅参数无效'; continue; }
+    const id = /^[\w-]{1,36}$/.test(String(raw.id || '')) ? String(raw.id) : crypto.randomUUID().slice(0, 8);
+    if (subs.some((s) => s.id === id)) { item.reason = '订阅 ID 已存在，保留当前订阅'; continue; }
+    item.canSelect = true;
+    if (!item.selected) { item.reason = '保留当前配置'; continue; }
+    if (subs.length >= 100) { item.reason = '订阅数量已达 100 个'; continue; }
+    const remapNode = (node) => {
+      const split = node.indexOf('|'), old = node.slice(0, split);
+      return split > 0 && old !== 'c' && restoredIds.has(old) ? restoredIds.get(old) + node.slice(split) : node;
+    };
+    value.servers = Array.from(new Set(value.servers.map((serverId) => restoredIds.get(serverId) || serverId)));
+    if (value.servers.some((serverId) => !serverIds.has(serverId))) { item.reason = '引用的服务器未导入或不存在，请调整服务器选择'; continue; }
+    value.names = Object.fromEntries(Object.entries(value.names).map(([node, name]) => [remapNode(node), name]));
+    value.exclude = value.exclude.map(remapNode);
+    item.changes = [
+      { field: '服务器', before: '—', after: value.servers.length + ' 台' },
+      { field: '自定义节点', before: '—', after: value.custom.length + ' 个' },
+      { field: '启用状态', before: '—', after: value.enabled ? '启用' : '停用' },
+      { field: '到期时间', before: '—', after: value.expires ? String(value.expires) : '无' },
+      { field: '订阅 Token', before: '未设置', after: /^[a-f0-9]{32}$/.test(String(raw.token || '')) ? '从备份恢复' : '重新生成' },
+    ];
+    item.action = 'add';
+    subs.push({ ...value, id, token: /^[a-f0-9]{32}$/.test(String(raw.token || '')) ? raw.token : randHex(16), created: Number(raw.created) || Date.now(), rotated: Date.now() });
+  }
+  if (incomingSubs.length > 100) items.push({ key: 'sub:limit', kind: 'sub', name: '其余 ' + (incomingSubs.length - 100) + ' 个订阅', action: 'skip', reason: '单次最多导入 100 个订阅', changes: [], canSelect: false });
+  selected.sort();
+  const previewHash = previewId + '.' + b64url(await crypto.subtle.sign('HMAC', await sessionKey(env), enc.encode(JSON.stringify([data, selected, rawServers, rawSubs, previewId]))));
+  const view = {
+    previewHash, selected, items,
+    added: items.filter((item) => item.kind === 'server' && item.action === 'add').length,
+    updated: items.filter((item) => item.kind === 'server' && item.action === 'update').length,
+    subs: items.filter((item) => item.kind === 'sub' && item.action === 'add').length,
+    skipped: items.filter((item) => item.action === 'skip').length,
+  };
+  return { view, servers, subs };
 }
 
 // ------------------------------------------------------------------ 最新版本
@@ -1710,13 +2090,61 @@ export async function unseal(env, keys) {
   return JSON.parse(dec.decode(pt));
 }
 
-export async function callAgent(srv, action, params, timeoutMs = 60000, openSocket = connect) {
+export async function diagnoseServer(srv, send = callAgent) {
+  const stages = [
+    { label: '已保存配置', state: 'pass', detail: '已读取这一台服务器的保存配置', next: '配置修改后重新保存并测试' },
+    { label: 'TCP/HTTP响应', state: 'unknown', detail: '尚未收到HTTP响应', next: '在VPS运行sb → 19 → 10，并核对TCP防火墙与安全组' },
+    { label: '认证与报文', state: 'unknown', detail: '尚未完成加密报文身份验证', next: '核对Token、API路径、IP白名单与双方系统时间' },
+    { label: '只读状态', state: 'pending', detail: '等待认证探活完成', next: '探活成功后检查read权限与服务状态' },
+  ];
+  const stateNames = { pass: '已确认', warn: '需处理', unknown: '未知', pending: '未执行' };
+  const result = () => ({ stages, summary: '面板接入诊断\n' + stages.map(s => s.label + ' [' + stateNames[s.state] + '] ' + s.detail + '\n下一步 ' + s.next).join('\n') });
+  if (srv.tokenError) {
+    stages[0] = { label: '已保存配置', state: 'warn', detail: '保存的凭据无法读取', next: '核对DATA_KEY配置后重新保存服务器Token' };
+    return result();
+  }
+  const observe = (phase, status) => {
+    if (phase === 'http') {
+      stages[1].state = 'pass';
+      stages[1].detail = '已收到HTTP响应（' + status + '）';
+    }
+    if (phase === 'authenticated') {
+      stages[2].state = 'pass';
+      stages[2].detail = '响应签名与请求绑定校验通过';
+    }
+  };
+  try {
+    const pong = await send(srv, 'ping', {}, 15000, undefined, observe);
+    if (!pong || pong.pong !== true) {
+      stages[2].state = 'warn';
+      stages[2].detail = '已验证的响应未确认探活成功';
+      return result();
+    }
+  } catch (_) {
+    stages[3].detail = '探活未完成，尚未执行状态查询';
+    return result();
+  }
+  try {
+    const status = await send(srv, 'status', {}, 15000, undefined, observe);
+    stages[3] = { label: '只读状态', state: status && typeof status.active === 'boolean' ? 'pass' : 'warn',
+      detail: status && typeof status.active === 'boolean' ? 'read权限可用，Sing-box' + (status.active ? '运行中' : '未运行') : '收到状态响应，未取得服务运行字段',
+      next: status && status.active ? '接入已完成，可继续查看服务器状态' : '在VPS检查Sing-box配置与服务状态' };
+  } catch (e) {
+    const missingRead = /^权限不足：此 Token 未授予 read 权限/.test(String(e.message || ''));
+    stages[3] = { label: '只读状态', state: 'warn', detail: missingRead ? '认证成功，未授予read权限' : '认证探活成功，状态查询未完成',
+      next: missingRead ? '在VPS的sb菜单19授予read权限后重新测试' : '在VPS运行sb → 19 → 10，核对服务与权限后重试' };
+  }
+  return result();
+}
+
+export async function callAgent(srv, action, params, timeoutMs = 60000, openSocket = connect, observe) {
   if (srv.tokenError) throw httpError(500, srv.tokenError);
   const keys = await deriveKeys(srv.token);
   const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
   const req = { ts: Math.floor(Date.now() / 1000), nonce, action, params };
   const body = enc.encode(JSON.stringify(await seal(req, keys)));
   const resp = await httpPost(srv.host, srv.port, srv.path || '/api', body, timeoutMs, openSocket);
+  if (observe) observe('http', resp.status);
   if (resp.status === 404) throw httpError(502, '服务器拒绝请求(404)：请检查Token、API路径、IP白名单，以及VPS系统时间是否准确');
   if (resp.status !== 200) throw httpError(502, '服务器返回 HTTP ' + resp.status);
   let out;
@@ -1727,6 +2155,7 @@ export async function callAgent(srv, action, params, timeoutMs = 60000, openSock
     throw httpError(502, '服务器响应无法解析：' + e.message);
   }
   if (!out || out.rn !== nonce) throw httpError(502, '响应与请求不匹配');
+  if (observe) observe('authenticated');
   if (!out.ok) throw httpError(502, out.error || '服务器执行失败');
   return out.data;
 }
@@ -2283,13 +2712,38 @@ function coreApiDetails(d){
  var native=flags.native_configured?'已配置':'未配置';
  return 'Clash API '+clash+' · 原生 gRPC API '+native;
 }
+function collectionHtml(d,range,compact){
+ var c=d&&d.collection;
+ if(!c||c.version!==1)return '<div class="small muted">采集状态未知，agent 未提供采集记录</div>';
+ function at(t){return Number.isFinite(t)&&t>0?fmtTime(t*1000):'未知'}
+ var gaps=(Array.isArray(c.gaps)?c.gaps:[]).filter(function(g){return g&&Number.isFinite(g.start)&&(!range||g.start<range[1]&&(g.end==null||g.end>=range[0]))});
+ var latest=gaps.slice(compact?-1:-32),lines=[];
+ lines.push('<div class="small '+(c.paused?'err':'muted')+'">'+(c.paused?'采集暂停，自 '+esc(at(c.pause_since)):c.running===false?'当前采集服务状态未知':'采集服务运行中')+' · 最后成功入账 '+esc(c.last_commit?at(c.last_commit):'暂无记录')+(compact?'（'+esc(zoneLabel(panelZone()))+'）':'')+'</div>');
+ if(c.proxy_unavailable_since)lines.push('<div class="small err">代理采集源不可用，自 '+esc(at(c.proxy_unavailable_since))+'</div>');
+ latest.forEach(function(g){lines.push('<div class="small '+(g.end==null?'err':'muted')+'">'+(g.source==='proxy'?'代理采集缺口 ':g.end==null?'暂停区间 ':'已恢复区间 ')+esc(at(g.start))+' ～ '+esc(g.end==null?'至今':at(g.end))+' · '+(g.precision==='estimated'?'累计计数补差，小时分布及连接归属为估算':g.precision==='unknown'?g.source==='proxy'?'代理累计差额未知':'重启前后的累计差额未知':'等待恢复后补差')+'</div>')});
+ if(c.truncated&&!compact)lines.push('<div class="small muted">仅保留最近 32 段采集缺口，更早的完整性未知</div>');
+ if(!compact&&range&&(!Number.isFinite(c.history_since)||range[0]<c.history_since))lines.push('<div class="small muted">'+(Number.isFinite(c.history_since)?'采集缺口记录从 '+esc(at(c.history_since))+' 开始，更早的完整性未知':'采集缺口历史起点未知')+'</div>');
+ if(c.persisted===false)lines.push('<div class="small err">采集状态尚未持久化，重启后记录可能缺失</div>');
+ if(c.error&&!c.paused&&!c.proxy_unavailable_since)lines.push('<div class="small err">采集异常，请检查服务器本地状态</div>');
+ return lines.join('');
+}
+function trafficPrecision(c,start,end,source){
+ if(!c||c.version!==1)return 'unknown';
+ var precision=!Number.isFinite(c.history_since)||start<c.history_since?'unknown':'';
+ if(c.truncated&&(!(c.gaps||[]).length||start<c.gaps[0].start))precision='unknown';
+ (c.gaps||[]).forEach(function(g){
+  if(source==='nic'&&g.source==='proxy')return;
+  if(g.start<end&&(g.end==null||g.end>=start))precision=g.precision==='estimated'&&precision!=='unknown'?'estimated':'unknown';
+ });
+ return precision;
+}
 function cardHtml(s){
  var st=S.status[s.id],d=st&&st.data,state=serverState(st),body='';
  if(!st){body='<div class="muted small">加载中…</div>'+cycleTools(s,false)}
  else if(st.error){body='<div class="err small">'+esc(st.error)+'</div>'+cycleTools(s,false)}
  else{
   var tr=d.traffic||{},ap=d.api||{},coreApis=coreApiDetails(d);
-  body='<div class="chips"><span class="chip">内核 '+esc(d.version||'未知')+'</span><span class="chip '+(tr.enabled?'okc':'')+'">流量统计 '+(tr.enabled?'开启':'关闭')+'</span></div>'+upgradeHint(s,d)+serverMetrics(d)+cycleVisual(s,d)+
+  body='<div class="chips"><span class="chip">内核 '+esc(d.version||'未知')+'</span><span class="chip '+(tr.enabled?'okc':'')+'">流量统计 '+(tr.enabled?'开启':'关闭')+'</span></div>'+collectionHtml(tr,null,true)+upgradeHint(s,d)+serverMetrics(d)+cycleVisual(s,d)+
   '<details class="server-details" data-server-details="'+esc(s.id)+'"><summary data-server-details="'+esc(s.id)+'">系统与服务详情</summary><div class="kv"><span>系统</span><span>'+esc(d.os||'-')+' / '+esc(d.hostname)+'</span>'+
   '<span>内核</span><span>sing-box '+esc(d.version||'-')+(d.active?'':' <b class="err">未运行</b>')+(S.latest&&!S.latest.stale&&needCore(d,S.latest.core)?' <span class="chip">有新内核 '+esc(S.latest.core)+'</span>':'')+'</span>'+
   (coreApis?'<span>内核接口配置</span><span>'+esc(coreApis)+'</span>':'')+
@@ -2309,7 +2763,7 @@ function cardHtml(s){
  '<span class="muted small server-address">'+esc(s.host)+':'+esc(s.port)+(s.group?' · '+esc(s.group):'')+(st&&st.ms?' · '+esc(st.ms)+'ms':'')+'</span></div>'+(s.note?'<p class="server-note">'+esc(s.note)+'</p>':'')+body+
  '<div class="actions server-main-actions">'+b('traffic','查流量','primary')+b('logs','访问日志')+b('links','节点链接')+'</div>'+
  '<details class="server-details section-divider" data-server-details="ops:'+esc(s.id)+'"><summary data-server-details="ops:'+esc(s.id)+'">详细查询与管理</summary>'+
- '<div class="actions">'+b('stats','IP统计')+b('peers','在线IP')+b('apilog','API日志')+'</div>'+
+ '<div class="actions">'+b('stats','IP统计')+b('peers','在线IP')+b('apilog','API日志')+b('diagnose','接入诊断')+'</div>'+
  '<div class="actions">'+b('edit','编辑服务器')+b('settings','日志/流量/定时')+b('refresh','刷新')+b('restart','重启')+b('reset','重置参数','danger')+b('del','删除','danger')+'</div></details></div>';
 }
 var serverRefreshSeq={},fleetRefreshSeq=0;
@@ -2332,6 +2786,7 @@ function refreshAll(){
 function onAction(act,id){
  var s=srvById(id);
  if(act==='refresh')return refreshOne(id);
+ if(act==='diagnose')return diagnoseDialog(s);
  if(act==='edit')return editServer(s);
  if(act==='cycleedit')return editServer(s,true);
  if(act==='cycletraffic'){S.trafficPreset={scope:'s:'+id,range:'cycle',group:'day',sort:'bytes',limit:200,split:false};return go('traffic')}
@@ -2341,6 +2796,15 @@ function onAction(act,id){
  if(act==='reset')return resetDialog([s]);
  if(act==='upgrade')return upgradeDialog([id]);
  var f={logs:logsDialog,stats:statsDialog,peers:peersDialog,links:linksDialog,settings:settingsDialog,apilog:apilogDialog}[act];if(f)f(s);
+}
+function diagnoseDialog(s){
+ modal('接入诊断','<p class="muted" id="d-status">正在测试已保存的这一台服务器…</p><div id="d-stages"></div><button id="d-copy" disabled>复制脱敏摘要</button>',true);
+ var root=$('d-stages'),status=$('d-status'),copy=$('d-copy');
+ return api('/api/servers/'+s.id+'/diagnose',{body:{}}).then(function(j){
+  status.textContent='诊断完成';var data=j.data;
+  root.innerHTML=data.stages.map(function(x){return '<div class="section"><b>'+esc(x.label)+' · '+esc({pass:'已确认',warn:'需处理',unknown:'未知',pending:'未执行'}[x.state]||'未知')+'</b><div>'+esc(x.detail)+'</div><p class="small muted">下一步 '+esc(x.next)+'</p></div>'}).join('');
+  copy.disabled=false;copy.addEventListener('click',function(){navigator.clipboard.writeText(data.summary).then(function(){toast('已复制脱敏摘要')},function(){toast('复制失败，请重试')})});
+ },function(){status.textContent='诊断请求未完成，请确认面板登录状态后重试'});
 }
 function editServer(s,focusCycle){
  s=s||{cycle:{mode:'off'}};var c=s.cycle||{mode:'off'};
@@ -2372,8 +2836,9 @@ function editServer(s,focusCycle){
  $('f-save').addEventListener('click',function(){
   var cycle={mode:val('f-cm'),day:Number(val('f-cday')),start:val('f-cstart'),len:Number(val('f-clen')),quotaGB:Number(val('f-cq')),alertPct:Number(val('f-ca')),count:val('f-cc'),source:val('f-cs')};
   var body={id:s.id,name:val('f-name'),group:val('f-group'),host:val('f-host'),port:val('f-port'),path:val('f-path'),token:val('f-token'),note:val('f-note'),cycle:cycle};
-  api('/api/servers',{body:body}).then(function(j){S.servers=j.data;var ns=s.id?srvById(s.id):S.servers[S.servers.length-1];closeModal();renderGrid();return refreshOne(ns.id).then(function(){var st=S.status[ns.id];toast(st.error?'已保存，但连接失败：'+st.error:'已保存，连接成功')})})
-  .catch(function(e){$('f-err').textContent=e.message});
+  var saveButton=$('f-save'),saveError=$('f-err');saveButton.disabled=true;saveError.textContent='';
+  api('/api/servers',{body:body}).then(function(j){S.servers=j.data;var ns=s.id?srvById(s.id):S.servers[S.servers.length-1];renderGrid();return diagnoseDialog(ns).then(function(){return refreshOne(ns.id)})})
+  .catch(function(e){saveError.textContent=e.message}).finally(function(){saveButton.disabled=false});
  });
 }
 // ---------- 升级 sing-box-yg（脚本 sb.sh 与 sbagent）与 sing-box 内核
@@ -2403,12 +2868,76 @@ function releaseNotesHtml(preset){
  if(!releases.length)return '';
  return '<details><summary>脚本更新内容 · 高于 '+esc(current)+(mixed?'（按当前范围最低版本）':'')+'</summary>'+releases.map(function(r){return '<h4>'+esc(r.version)+'</h4><pre class="link" style="white-space:pre-wrap">'+esc(r.notes.join('\\n'))+'</pre>'}).join('')+'</details>';
 }
+var UPGRADE_STATES={pending:'未发送',sending:'已发送，待核对',checking:'等待核对版本',done:'已确认达到目标',failed:'服务器报告失败',rollback:'服务器报告已回滚',unknown:'响应中断，结果待核对'};
+function upgradeRowText(row){
+ return ['script','core'].filter(function(k){return row[k]}).map(function(k){
+  var p=row[k],seen=p.checked?'（'+fmtTime(p.checked)+' 读到 '+p.installed+'）':'';
+  return (k==='script'?'脚本与 agent':'内核')+' · '+(UPGRADE_STATES[p.state]||'状态未知')+seen+(p.hint?' · '+p.hint:'');
+ }).join('；');
+}
+async function processUpgradeRow(batch,row,mode,dialog,changed){
+ var endpoint='/api/upgrades/'+batch.id+'/'+encodeURIComponent(row.id);
+ async function send(step,operation){
+  row=(await api(endpoint,{body:{step:step,mode:operation}})).data;
+  if(dialog.isConnected)changed(row);
+ }
+ for(var step of ['script','core']){
+  if(!row[step]||row[step].state==='done')continue;
+  if(!dialog.isConnected)return false;
+  await send(step,mode);
+  if(mode==='check')continue;
+  var until=Date.now()+90000;
+  while(row[step].state==='checking'&&Date.now()<until&&dialog.isConnected){
+   await new Promise(function(resolve){setTimeout(resolve,3000)});
+   if(!dialog.isConnected)return false;
+   try{await send(step,'check')}catch(e){if(Date.now()>=until)throw e}
+  }
+  if(row[step].state!=='done')return false;
+ }
+ return ['script','core'].every(function(k){return !row[k]||row[k].state==='done'});
+}
+function upgradeHistoryDialog(){
+ var dialog=modal('升级记录','<div class="bar"><label>批次 <select id="uh-select"></select></label><button id="uh-reload">刷新记录</button></div><div id="uh-body" aria-live="polite"></div>');
+ var select=$('uh-select'),out=$('uh-body'),batch=null,seq=0,working=false;
+ function table(){
+  out.innerHTML='<div class="tablewrap"><table><thead><tr><th>服务器</th><th>执行状态</th><th>操作</th></tr></thead><tbody>'+
+   batch.rows.map(function(r){
+    var done=['core','script'].every(function(k){return !r[k]||r[k].state==='done'});
+    return '<tr><td>'+esc(r.name)+'</td><td>'+esc(upgradeRowText(r))+'</td><td>'+(done?'':'<button data-uh="check" data-id="'+esc(r.id)+'">核对版本</button> <button data-uh="retry" data-id="'+esc(r.id)+'">核对并继续</button>')+'</td></tr>';
+   }).join('')+'</tbody></table></div>';
+ }
+ async function load(){
+  var ticket=++seq,id=select.value;if(!id)return;
+  busy(out);try{var j=await api('/api/upgrades/'+id);if(ticket!==seq||!dialog.isConnected)return;batch=j.data;table()}catch(e){if(ticket===seq)fail(out,e)}
+ }
+ async function list(){
+  var prev=select.value;busy(out);
+  try{
+   var records=(await api('/api/upgrades')).data;if(!dialog.isConnected)return;
+   select.innerHTML=records.map(function(b){return '<option value="'+esc(b.id)+'">'+esc(fmtTime(b.created)+' · '+[b.script,b.core].filter(Boolean).join(' + ')+' · '+b.count+' 台')+'</option>'}).join('');
+   if(!records.length){out.textContent='暂无升级记录';return}
+   if(records.some(function(b){return b.id===prev}))select.value=prev;
+   await load();
+  }catch(e){fail(out,e)}
+ }
+ out.addEventListener('click',async function(e){
+  var b=e.target.closest('[data-uh]');if(!b||working||!batch)return;
+  var row=batch.rows.find(function(r){return r.id===b.dataset.id});if(!row)return;
+  if(b.dataset.uh==='retry'&&!confirm('核对「'+row.name+'」当前版本，并执行仍未完成的升级步骤？'))return;
+  working=true;select.disabled=true;$('uh-reload').disabled=true;b.disabled=true;
+  try{
+   await processUpgradeRow(batch,row,b.dataset.uh,dialog,function(update){Object.assign(row,update);table()});
+  }catch(err){toast(upgradeErrorText(err.message))}
+  finally{working=false;if(dialog.isConnected){select.disabled=false;$('uh-reload').disabled=false;await load()}}
+ });
+ select.addEventListener('change',load);$('uh-reload').addEventListener('click',list);list();
+}
 function upgradeDialog(preset){
  var dialog=modal('检查更新 / 升级','<div id="u-latest" class="small"></div>'+
  '<div class="bar" style="margin:8px 0"><span class="small">升级内容：</span><select id="u-what"><option value="script">sing-box-yg 脚本与 agent</option><option value="core">sing-box 内核：最新正式版</option><option value="corepre">sing-box 内核：最新测试版</option><option value="corever">sing-box 内核：指定版本</option><option value="both">脚本与 agent + 内核最新正式版</option></select>'+
  '<input id="u-ver" placeholder="如 1.12.10 或 1.13.0-rc.1" size="20" hidden></div>'+
  '<div class="tablewrap" style="margin:8px 0"><table><thead><tr><th><input type="checkbox" id="u-all"></th><th>服务器</th><th>当前脚本</th><th>当前agent</th><th>当前内核</th><th>状态</th></tr></thead><tbody id="u-rows"></tbody></table></div>'+
- '<div class="bar"><button class="primary" id="u-go">升级所选</button><button id="u-outdated">一键升级全部需要升级的</button><button id="u-refresh">重新检查</button><span id="u-st" class="small muted"></span></div>'+
+ '<div class="bar"><button class="primary" id="u-go">升级所选</button><button id="u-outdated">一键升级全部需要升级的</button><button id="u-refresh">重新检查</button><button id="u-history">升级记录</button><span id="u-st" class="small muted"></span></div>'+
  '<p class="small muted">远程升级需在 VPS 的 sb → 19 → 6 单独授权。内核从 SagerNet 官方 Releases 下载，切换期间连接会中断。sbagent 1.4.12 起，同配置系列换核会校验并保留当前配置，跨越 1.10 兼容边界时会切换模板。降级可使用「指定版本」。</p>');
  var st={},latestError='',running=false;
  function what(){return val('u-what')}
@@ -2454,26 +2983,6 @@ function upgradeDialog(preset){
   ]).then(function(){if(dialog.isConnected){$('u-st').textContent='';draw()}})
     .finally(function(){setBusy(false)});
  }
- function cellOf(s){return function(h){st[s.id]=h;var el=dialog.isConnected&&$('u-s-'+s.id);if(el)el.innerHTML=h}}
- function scriptOne(s){
-  var cell=cellOf(s);cell('升级脚本中…');
-  return call(s.id,'upgrade').then(function(r){
-   var target=r.to.agent;cell('已替换为 '+esc(r.to.script)+' / agent '+esc(target)+'，等待重启…');
-   var t0=Date.now();
-   return new Promise(function(done){(function poll(){setTimeout(function(){call(s.id,'status').then(function(d){
-     if(scriptUpgradeComplete(d,r.to)){S.status[s.id]={data:d};cell('<span class="okc">✔ 脚本已升级到 '+esc(d.script_version)+' / agent '+esc(d.agent)+'</span>');draw();done(true)}
-     else if(Date.now()-t0>90000){cell('<span class="err">重启后版本仍为 '+esc(d.agent)+'，可能已自动回滚，请在VPS上查看</span>');done(false)}else poll();
-    },function(){if(Date.now()-t0>90000){cell('<span class="err">升级后无法连接，请在VPS上检查 sbagent 服务</span>');done(false)}else poll()})},3000)})()});
-  },function(e){cell('<span class="err">'+esc(upgradeErrorText(e.message))+'</span>');return false});
- }
- function coreOne(s,ver){
-  var cell=cellOf(s);cell('下载并切换内核 '+esc(ver)+' 中…（约需 10~60 秒）');
-  return call(s.id,'coreupgrade',{version:ver}).then(function(r){
-   var result=r.changed?'内核 '+esc(r.from)+' → '+esc(r.to):'内核已是 '+esc(r.to);
-   cell('<span class="'+(r.active?'okc':'err')+'">'+result+(r.active?'':'，服务未运行')+'</span>');
-   return refreshOne(s.id).then(function(){return r.active===true});
-  },function(e){cell('<span class="err">'+esc(upgradeErrorText(e.message))+'</span>');return false});
- }
  function run(ids){
   if(running||$('u-refresh').disabled)return;
   var list=ids.map(srvById).filter(Boolean),w=what(),ver=coreTarget();
@@ -2493,18 +3002,21 @@ function upgradeDialog(preset){
   if(!confirm('对 '+list.length+' 台服务器执行 '+label+' 更新？'+(notes.length?'\\n'+notes.join('\\n'):'')))return;
   running=true;setBusy(true);
   $('u-st').textContent='升级中…';
-  var one=function(s){
-   if(w==='script')return scriptOne(s);
-   if(w!=='both')return coreOne(s,ver);
-   var d=S.status[s.id]?.data;
-   var script=needUpgrade(d)?scriptOne(s):Promise.resolve(true);
-   return script.then(function(ok){if(!ok)return false;return needCore(S.status[s.id]?.data,ver)?coreOne(s,ver):true});
-  };
-  // 分批进行，每批3台，避免同时大量下载与重启
-  var chain=Promise.resolve(),res=[];
-  for(var i=0;i<list.length;i+=3)(function(part){chain=chain.then(function(){return Promise.all(part.map(one)).then(function(r){res=res.concat(r)})})})(list.slice(i,i+3));
-  chain.then(function(){var ok=res.filter(Boolean).length;if(dialog.isConnected)$('u-st').textContent='完成：成功 '+ok+' 台，失败 '+(res.length-ok)+' 台';scheduleRender()})
-   .catch(function(e){if(dialog.isConnected)$('u-st').textContent=e.message})
+  api('/api/upgrades',{body:{kind:w,ids:list.map(function(s){return s.id}),script:S.latest?.script,agent:S.latest?.agent,core:ver}}).then(async function(j){
+   var batch=j.data;
+   var results=await parallelReads(batch.rows,3,async function(row){
+    if(!dialog.isConnected)return false;
+    var cell=function(text){st[row.id]=esc(text);var el=dialog.isConnected&&$('u-s-'+row.id);if(el)el.textContent=text};
+    cell('核对当前版本…');
+    try{
+     var done=await processUpgradeRow(batch,row,'run',dialog,function(updated){cell(upgradeRowText(updated))});
+     if(done&&dialog.isConnected)await refreshOne(row.id,true);
+     return done;
+    }catch(e){cell(upgradeErrorText(e.message));return false}
+   });
+   if(dialog.isConnected)$('u-st').textContent='已确认完成 '+results.filter(Boolean).length+' / '+results.length+' 台，可在升级记录中核对';
+   scheduleRender();
+  }).catch(function(e){if(dialog.isConnected)$('u-st').textContent=e.message})
    .finally(function(){running=false;setBusy(false)});
  }
  $('u-what').addEventListener('change',function(){st={};draw()});
@@ -2513,6 +3025,7 @@ function upgradeDialog(preset){
  $('u-go').addEventListener('click',function(){run(Array.prototype.map.call(document.querySelectorAll('[data-u]:checked'),function(c){return c.getAttribute('data-u')}))});
  $('u-outdated').addEventListener('click',function(){run(S.servers.filter(function(s){var x=S.status[s.id];return x&&x.data&&!unavailable(x.data)&&needs(x.data)}).map(function(s){return s.id}))});
  $('u-refresh').addEventListener('click',function(){refresh(true)});
+ $('u-history').addEventListener('click',upgradeHistoryDialog);
  draw();refresh(false);
 }
 function groupsDialog(){
@@ -2723,17 +3236,39 @@ function batchDialog(){
 // ---------- 导入导出
 function ioDialog(){
  modal('导入 / 导出','<div class="section"><h3>导出备份（服务器含Token、订阅）</h3><div class="bar"><input type="password" id="i-pw" placeholder="请输入管理密码确认"><button id="i-exp">导出为JSON</button></div></div>'+
- '<div class="section"><h3>导入</h3><div class="field"><span class="small muted">粘贴导出的备份JSON，或一台/多台服务器的对接JSON（同IP+端口会被覆盖）</span><textarea id="i-json" rows="8"></textarea></div><button class="primary" id="i-go">导入</button> <span id="i-res" class="small"></span></div>',true);
+ '<div class="section"><h3>导入</h3><div class="field"><span class="small muted">粘贴备份或服务器对接 JSON，先检查差异，再选择需要导入的项目。</span><textarea id="i-json" rows="8"></textarea></div><button id="i-go">预览差异</button> <span id="i-res" class="small"></span><div id="i-preview" hidden></div></div>',true);
  $('i-exp').addEventListener('click',function(){
   fetch('/api/export',{method:'POST',headers:{'x-sbyg':'1','content-type':'application/json'},body:JSON.stringify({password:$('i-pw').value}),credentials:'same-origin'}).then(function(r){
    if(!r.ok)return r.json().then(function(j){throw new Error(j.error||'导出失败')});
    return r.blob().then(function(b){var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='sbyg-backup.json';a.click();setTimeout(function(){URL.revokeObjectURL(a.href)},5000)});
   }).catch(function(e){toast(e.message)});
  });
- $('i-go').addEventListener('click',function(){
-  var v;try{v=JSON.parse(val('i-json'))}catch(e){return toast('JSON格式错误')}
-  api('/api/import',{body:v}).then(function(j){$('i-res').textContent='新增服务器 '+j.data.added+' 台，更新 '+j.data.updated+' 台，新增订阅 '+j.data.subs+' 个';loadServers()}).catch(function(e){toast(e.message)});
- });
+ var importSource=null,importPreview=null,importSequence=0;
+ function clearImportPreview(){importSequence++;importPreview=null;var el=$('i-preview');if(el){el.hidden=true;el.innerHTML=''}if($('i-go'))$('i-go').disabled=false}
+ $('i-json').addEventListener('input',function(){clearImportPreview();$('i-res').textContent='输入已变化，请重新预览。'});
+ function showImportPreview(selected){
+  var seq=++importSequence;
+  importPreview=null;$('i-go').disabled=true;$('i-res').textContent='正在检查差异…';
+  $('i-preview').querySelectorAll('input,button').forEach(function(el){el.disabled=true});
+  var body={data:importSource};if(selected)body.selected=selected;
+  api('/api/import/preview',{body:body}).then(function(j){
+   if(seq!==importSequence||!$('i-preview'))return;
+   importPreview=j.data;var p=j.data,out=$('i-preview');out.hidden=false;
+   out.innerHTML='<p>新增服务器 '+p.added+' 台，覆盖 '+p.updated+' 台，新增订阅 '+p.subs+' 个，跳过 '+p.skipped+' 项。</p>'+
+    p.items.map(function(item){return '<div class="section"><label><input type="checkbox" data-import="'+esc(item.key)+'"'+(item.selected?' checked':'')+(item.canSelect?'':' disabled')+'> '+esc(item.kind==='server'?'服务器':'订阅')+' · '+esc(item.name)+'</label> <span class="chip">'+({add:'新增',update:'覆盖',skip:'跳过'}[item.action]||'跳过')+'</span>'+
+     (item.reason?'<p class="small muted">'+esc(item.reason)+'</p>':'')+
+     (item.changes.length?'<div class="tablewrap"><table><thead><tr><th>字段</th><th>当前</th><th>导入后</th></tr></thead><tbody>'+item.changes.map(function(c){return '<tr><td>'+esc(c.field)+'</td><td>'+esc(c.before)+'</td><td>'+esc(c.after)+'</td></tr>'}).join('')+'</tbody></table></div>':'')+'</div>'}).join('')+
+    '<div class="bar"><button class="primary" id="i-confirm"'+(p.added+p.updated+p.subs?'':' disabled')+'>确认导入</button><button id="i-cancel">取消</button></div>';
+   $('i-res').textContent='取消勾选可保留当前配置。';
+   out.querySelectorAll('[data-import]').forEach(function(box){box.addEventListener('change',function(){var next=importPreview.selected.filter(function(k){return k!==box.getAttribute('data-import')});if(box.checked)next.push(box.getAttribute('data-import'));showImportPreview(next)})});
+   $('i-cancel').addEventListener('click',function(){clearImportPreview();$('i-res').textContent='已取消，配置未写入。'});
+   $('i-confirm').addEventListener('click',function(){
+    if(!importPreview)return;var current=importPreview;importPreview=null;out.querySelectorAll('input,button').forEach(function(el){el.disabled=true});$('i-json').disabled=true;$('i-res').textContent='正在导入…';
+    api('/api/import/confirm',{body:{data:importSource,selected:current.selected,previewHash:current.previewHash}}).then(function(result){if(!$('i-res'))return;clearImportPreview();$('i-res').textContent='新增服务器 '+result.data.added+' 台，覆盖 '+result.data.updated+' 台，新增订阅 '+result.data.subs+' 个';loadServers()}).catch(function(e){if($('i-res'))$('i-res').textContent=e.message+'。请重新预览差异。'}).finally(function(){if($('i-json'))$('i-json').disabled=false});
+   });
+  }).catch(function(e){if(seq===importSequence&&$('i-res')){clearImportPreview();$('i-res').textContent=e.message}}).finally(function(){if(seq===importSequence&&$('i-go'))$('i-go').disabled=false});
+ }
+ $('i-go').addEventListener('click',function(){try{importSource=JSON.parse(val('i-json'))}catch(e){return toast('JSON格式错误')}showImportPreview()});
 }
 
 // ================= 流量统计
@@ -2842,7 +3377,7 @@ function trafficTimeRows(buckets,group,source,zone){
  var rows=new Map(),nic=source==='nic',hour=group==='hour';
  buckets.forEach(function(b){
   var up=nic?b.tx:b.up,down=nic?b.rx:b.down;
-  if(nic?up==null||down==null:!(up||down||b.conns))return;
+  if(nic?up==null||down==null:!(up||down||b.conns||b.proxySampled))return;
   var time=b.t*1000,local=panelClock.wall(time+(hour?0:3599999),zone),calendar=new Date(local);
   var key=calendar.toISOString().slice(0,hour?16:group==='month'?7:10).replace('T',' ');
   var id=hour?b.t:key,row=rows.get(id);
@@ -2862,6 +3397,14 @@ function trafficTimeRows(buckets,group,source,zone){
 }
 function nicAvailable(d){
  return !!(d.nic&&(Number.isFinite(d.nic.sampled)?d.nic.sampled>0:d.nic.rx||d.nic.tx));
+}
+function proxyAvailable(d){
+ if(d.total&&Number.isFinite(d.total.sampled))return d.total.sampled>0;
+ return d.total&&(d.total.up||d.total.down)||d.matched&&(d.matched.up||d.matched.down||d.matched.conns)?true:null;
+}
+function proxyAmount(d,filtered){
+ var available=proxyAvailable(d),value=filtered?d.matched:d.total;
+ return available===true||value.up||value.down?fmtBytes(value.up+value.down):available===false?'暂无样本':'覆盖未知';
 }
 function sortTrafficTimes(rows){
  var starts=new Map();
@@ -2906,18 +3449,20 @@ function runTraffic(){
    if(nicAvailable(d)){nic.rx+=d.nic.rx;nic.tx+=d.nic.tx;nic.servers++}
    mt.up+=d.matched.up;mt.down+=d.matched.down;mt.conns+=d.matched.conns;
    if(q.group==='server'){
-    if(!nicMode||nicAvailable(d))rows.push({key:r.s.name,srv:r.s,up:nicMode?d.nic.tx:d.matched.up,down:nicMode?d.nic.rx:d.matched.down,conns:d.matched.conns,ips:'—',hosts:'—',servers:[r.s.name]});
+    if(nicMode?nicAvailable(d):proxyAvailable(d)===true)rows.push({key:r.s.name,srv:r.s,up:nicMode?d.nic.tx:d.matched.up,down:nicMode?d.nic.rx:d.matched.down,conns:d.matched.conns,ips:'—',hosts:'—',servers:[r.s.name]});
     return;
    }
    if(timeline&&!Array.isArray(d.buckets)){errs.push(r.s.name+'：需要 sbagent 1.4.9 才能查询面板时区的时间分组');return}
    if(d.truncated)partial.push(r.s.name);
    var result=timeline?trafficTimeRows(d.buckets,q.group,q.source,panelZone()):d.rows;
    result.forEach(function(x){
+    if(timeline)x.precision=trafficPrecision(d.collection,x.start,x.end,q.source);
     if(split){rows.push(Object.assign({},x,{srv:r.s,servers:[r.s.name]}));return}
     var key=timeline?x.start:x.key;
     var o=merged[key];
     if(!o){merged[key]=Object.assign({},x,{servers:[r.s.name]});return}
     o.up+=x.up;o.down+=x.down;o.conns+=x.conns;o.ips=timeline?'—':Math.max(o.ips,x.ips);o.hosts=timeline?'—':Math.max(o.hosts,x.hosts);o.servers.push(r.s.name);
+    if(x.precision)o.precision=x.precision==='unknown'||o.precision==='unknown'?'unknown':'estimated';
    });
   });
   if(!split&&q.group!=='server')rows=Object.keys(merged).map(function(k){return merged[k]});
@@ -2949,17 +3494,21 @@ function runTraffic(){
 }
 function drawTraffic(arr,q,list,m){
  var nicMode=q.source==='nic',upLabel=nicMode?'发送':'上行',downLabel=nicMode?'接收':'下行';
+ var proxySamples=(m.per||[]).filter(function(p){return p.d&&proxyAvailable(p.d)===true}).length;
+ var proxyUnknown=(m.per||[]).filter(function(p){return p.d&&proxyAvailable(p.d)===null}).length;
+ var proxyText=proxySamples||m.tot.up||m.tot.down?fmtBytes(m.tot.up+m.tot.down):proxyUnknown?'采样覆盖未知':'暂无采集数据';
  $('t-sum').innerHTML='<div class="card"><h3>流量汇总</h3><div class="small muted">'+esc(list.length===1?list[0].name:list.length+' 台服务器')+' · '+fmtTime(m.range[0]*1000).slice(0,16)+' ～ '+fmtTime(m.range[1]*1000).slice(0,16)+'</div><div class="query-results">'+
- '<div><span>代理总流量</span><b>'+fmtBytes(m.tot.up+m.tot.down)+'</b><small>上行 '+fmtBytes(m.tot.up)+' · 下行 '+fmtBytes(m.tot.down)+'</small></div>'+
+ '<div><span>代理总流量</span><b>'+proxyText+'</b><small>'+(proxySamples||m.tot.up||m.tot.down?'上行 '+fmtBytes(m.tot.up)+' · 下行 '+fmtBytes(m.tot.down)+' · '+proxySamples+'/'+list.length+' 台有样本':proxyUnknown?'旧版 agent 的零值覆盖无法确认':'所选时段尚无代理样本')+'</small></div>'+
  '<div><span>服务器网卡总量</span><b>'+(m.nic.servers?fmtBytes(m.nic.rx+m.nic.tx):'暂无采集数据')+'</b><small>'+(m.nic.servers?'发送 '+fmtBytes(m.nic.tx)+' · 接收 '+fmtBytes(m.nic.rx)+' · '+m.nic.servers+'/'+list.length+' 台有样本':'')+'</small></div>'+
- (nicMode?'':'<div><span>筛选代理流量</span><b>'+fmtBytes(m.mt.up+m.mt.down)+'</b><small>'+m.mt.conns+' 条连接</small></div>')+'</div><div class="small muted section-divider">网卡总量包含经过网卡的代理流量。查询按采集小时桶统计。共 '+m.total+' 项'+(m.total>arr.length?'，显示前 '+arr.length+' 项':'')+'</div>'+
+ (nicMode?'':'<div><span>筛选代理流量</span><b>'+(proxySamples||m.mt.up||m.mt.down?fmtBytes(m.mt.up+m.mt.down):proxyUnknown?'覆盖未知':'暂无样本')+'</b><small>'+m.mt.conns+' 条连接</small></div>')+'</div><div class="small muted section-divider">网卡总量包含经过网卡的代理流量。查询按采集小时桶统计。共 '+m.total+' 项'+(m.total>arr.length?'，显示前 '+arr.length+' 项':'')+'</div>'+
  (m.partial.length?'<div class="small muted">'+esc(m.partial.join('、'))+'的时间表仅显示最新一段，缩短查询范围可查看较早数据。</div>':'')+
  (m.unknownGeo?'<div class="small muted">'+m.unknownGeo+' 个源 IP 未取得归属地，归属地筛选结果可能不完整。</div>':'')+
- (m.errs.length?'<div class="err small">'+esc(m.errs.join('；'))+'</div>':'')+(m.off.length?'<div class="small muted">未开启流量统计：'+esc(m.off.join('、'))+'</div>':'')+'</div>';
+ (m.errs.length?'<div class="err small">'+esc(m.errs.join('；'))+'</div>':'')+(m.off.length?'<div class="small muted">未开启流量统计：'+esc(m.off.join('、'))+'</div>':'')+
+ (m.per||[]).map(function(p){return p.d?'<div class="section-divider"><b class="small">'+esc(p.s.name)+' · 采集记录（'+esc(zoneLabel(panelZone()))+'）</b>'+collectionHtml(p.d,m.range,false)+'</div>':''}).join('')+'</div>';
  if(list.length>1&&q.group!=='server'){
   $('t-srvsum').innerHTML='<div class="tablewrap" style="margin-bottom:10px;max-height:220px"><table><thead><tr><th>服务器</th><th>分组</th><th class="num">代理总流量</th><th class="num">网卡流量</th><th class="num">筛选结果</th><th class="num">连接</th><th></th></tr></thead><tbody>'+
   m.per.map(function(p){if(p.e)return '<tr><td>'+esc(p.s.name)+'</td><td>'+esc(p.s.group)+'</td><td colspan="5" class="err small">'+esc(p.e.message)+'</td></tr>';var d=p.d;
-   return '<tr><td><a data-scope="'+esc(p.s.id)+'">'+esc(p.s.name)+'</a></td><td>'+esc(p.s.group)+'</td><td class="num">'+fmtBytes(d.total.up+d.total.down)+'</td><td class="num">'+(nicAvailable(d)?fmtBytes(d.nic.rx+d.nic.tx):'—')+'</td><td class="num"><b>'+fmtBytes(d.matched.up+d.matched.down)+'</b></td><td class="num">'+d.matched.conns+'</td><td class="small muted">'+(d.enabled?'':'未开启统计')+'</td></tr>'}).join('')+'</tbody></table></div>';
+   return '<tr><td><a data-scope="'+esc(p.s.id)+'">'+esc(p.s.name)+'</a></td><td>'+esc(p.s.group)+'</td><td class="num">'+proxyAmount(d,false)+'</td><td class="num">'+(nicAvailable(d)?fmtBytes(d.nic.rx+d.nic.tx):'—')+'</td><td class="num"><b>'+proxyAmount(d,true)+'</b></td><td class="num">'+d.matched.conns+'</td><td class="small muted">'+(d.enabled?'':'未开启统计')+'</td></tr>'}).join('')+'</tbody></table></div>';
   bind($('t-srvsum'),'a[data-scope]',function(a){var n=JSON.parse(JSON.stringify(q));n.scope='s:'+a.getAttribute('data-scope');TS.stack.push({label:srvById(a.getAttribute('data-scope')).name,q:n});runTraffic()});
  }
  if(m.timeline&&arr.length&&!m.split)$('t-chart').innerHTML=chart(arr.slice().reverse(),upLabel,downLabel);
@@ -2980,7 +3529,7 @@ function drawTrafficTable(out,rows,q,list,m,max,nicMode,upLabel,downLabel){
  out.innerHTML=rows.length?'<table><thead><tr>'+(m.split?'<th>服务器</th>':'')+'<th>'+esc(label)+'</th>'+(ipCol?'<th>归属地</th><th>运营商</th>':'')+'<th class="num">'+upLabel+'</th><th class="num">'+downLabel+'</th><th class="num">合计</th><th>占比</th>'+(nicMode?'':'<th class="num">连接</th><th class="num">IP数</th><th class="num">地址数</th>')+(!m.split&&list.length>1&&q.group!=='server'?'<th>服务器</th>':'')+'<th></th></tr></thead><tbody>'+
  rows.map(function(x,i){var t=x.up+x.down,ip=ipCol?ipOf(x.key,q.group):null,g=ip?GEO[ip]:null;
   return '<tr>'+(m.split?'<td>'+esc(x.srv?x.srv.name:x.servers.join('、'))+(x.srv&&x.srv.group?' <span class="small muted">'+esc(x.srv.group)+'</span>':'')+'</td>':'')+
-  '<td class="wrap">'+(nicMode&&q.group==='hour'?esc(x.key):'<a data-drill="'+i+'">'+esc(x.key)+'</a>')+(ip?' <span data-traffic-ip="'+esc(ip)+'" data-geo-field="tags">'+geoTags(g)+'</span>':'')+'</td>'+
+  '<td class="wrap">'+(nicMode&&q.group==='hour'?esc(x.key):'<a data-drill="'+i+'">'+esc(x.key)+'</a>')+(x.precision?'<div class="small muted">'+(x.precision==='estimated'?'含累计补差估算':'采集完整性未知')+'</div>':'')+(ip?' <span data-traffic-ip="'+esc(ip)+'" data-geo-field="tags">'+geoTags(g)+'</span>':'')+'</td>'+
   (ipCol?'<td data-traffic-ip="'+esc(ip||'')+'" data-geo-field="location">'+esc(geoText(g)||'—')+'</td><td class="wrap small" data-traffic-ip="'+esc(ip||'')+'" data-geo-field="isp">'+esc(geoIsp(g)||'—')+'</td>':'')+
   '<td class="num">'+fmtBytes(x.up)+'</td><td class="num">'+fmtBytes(x.down)+'</td><td class="num"><b>'+fmtBytes(t)+'</b></td><td><div class="meter"><i style="width:'+Math.max(1,Math.round(t/max*100))+'%"></i></div></td>'+(nicMode?'':'<td class="num">'+x.conns+'</td><td class="num">'+x.ips+'</td><td class="num">'+x.hosts+'</td>')+
   (!m.split&&list.length>1&&q.group!=='server'?'<td class="small">'+esc(x.servers.join('、'))+'</td>':'')+'<td>'+(ip?'<a data-dev="'+i+'">IP 连接详情</a>':'')+'</td></tr>'}).join('')+'</tbody></table>':'<p class="muted" style="padding:8px">没有数据</p>';
@@ -3037,6 +3586,7 @@ function deviceDialog(ip,list,range){
      if(oldAgent(r[0],true))return{s:s,e:new Error(OLD_AGENT)};
      r[4].records=(r[4].records||[]).filter(function(l){return l.src===ip});return{s:s,r:r}},function(e){return{s:s,e:e}});
   })).then(function(rs){
+  summary.innerHTML+=rs.map(function(x){return x.e?'':'<div class="section-divider"><b class="small">'+esc(x.s.name)+' · 采集记录（'+esc(zoneLabel(panelZone()))+'）</b>'+collectionHtml(x.r[0],range,false)+'</div>'}).join('');
   var seen=rs.filter(function(x){if(x.e)return true;var h=x.r[0].matched;return h.up||h.down||h.conns||x.r[4].records.length||x.r[3].peers.some(function(p){return p.ip===ip})||x.r[3].unavailable||x.r[4].unavailable});
   if(!seen.length){out.innerHTML='<p class="muted">该源 IP 在所选区间没有代理流量统计，当前连接和已保留日志中也没有匹配记录。</p>';return}
   summary.innerHTML+='<div class="tablewrap" style="margin-bottom:10px"><table><thead><tr><th>经由服务器</th><th>分组 / 地址</th><th class="num">区间代理流量</th><th class="num">区间连接数</th><th>入站协议</th><th>最近连接日志（VPS 时间）</th><th>当前连接</th></tr></thead><tbody>'+
@@ -3061,9 +3611,9 @@ function chart(arr,upLabel,downLabel){
  if(!arr.length)return '';
  upLabel=upLabel||'上行';downLabel=downLabel||'下行';
  function bytes(v){v=Number(v);return Number.isFinite(v)&&v>0?v:0}
- var rows=arr.map(function(x){return {key:String(x.key==null?'':x.key),up:bytes(x.up),down:bytes(x.down)}}),max=0,peak=0;
+ var rows=arr.map(function(x){return {key:String(x.key==null?'':x.key),up:bytes(x.up),down:bytes(x.down),precision:x.precision}}),max=0,peak=0;
  rows.forEach(function(x,i){if(x.up+x.down>max){max=x.up+x.down;peak=i}});
- function detail(x){return x.key+' · ↑ '+fmtBytes(x.up)+' · ↓ '+fmtBytes(x.down)+' · 合计 '+fmtBytes(x.up+x.down)}
+ function detail(x){return x.key+' · ↑ '+fmtBytes(x.up)+' · ↓ '+fmtBytes(x.down)+' · 合计 '+fmtBytes(x.up+x.down)+(x.precision==='estimated'?' · 含累计补差，时点及归属为估算':x.precision==='unknown'?' · 采集完整性未知':'')}
  var bars=rows.map(function(x,i){var text=detail(x),scale=max||1,label=x.key.length>10?x.key.slice(11):x.key.length===10?x.key.slice(5):x.key;
   return '<button class="chart-column" type="button" tabindex="'+(i===peak?'0':'-1')+'" data-chart-detail="'+esc(text)+'" aria-label="'+esc(text)+'" title="'+esc(text)+'"><span class="chart-stack" aria-hidden="true"><i class="chart-down" style="height:'+(x.down/scale*100)+'%"></i><i class="chart-up" style="height:'+(x.up/scale*100)+'%"></i></span><span class="chart-label" aria-hidden="true">'+(i%Math.ceil(rows.length/8)===0?esc(label):'')+'</span></button>';
  });
@@ -3128,7 +3678,7 @@ function drawSubs(list){
   if(a==='rotate'){if(confirm('重置「'+s.name+'」的订阅链接？旧链接立即失效。'))api('/api/subs/'+id+'/rotate',{body:{}}).then(function(j){toast('已重置');drawSubs(j.data)}).catch(function(e){toast(e.message)});return}
   if(a==='del'){if(confirm('删除订阅「'+s.name+'」？'))api('/api/subs/'+id,{method:'DELETE'}).then(function(j){drawSubs(j.data)}).catch(function(e){toast(e.message)});return}
   if(a==='ips'){var st=s.stat||{ips:[]};modal('订阅访问IP · '+esc(s.name),'<p class="small muted">如出现陌生IP，说明订阅链接可能已泄露，请重置订阅链接，并对相关服务器重置参数。</p><div class="tablewrap"><table><thead><tr><th>IP</th><th>地区</th><th>次数</th><th>首次</th><th>最近</th></tr></thead><tbody>'+st.ips.map(function(x){return '<tr><td>'+esc(x.ip)+geoSpan(x.ip)+'</td><td>'+esc(x.cc)+'</td><td>'+(x.n||1)+'</td><td>'+fmtTime(x.first)+'</td><td>'+fmtTime(x.last)+'</td></tr>'}).join('')+'</tbody></table></div>'+(st.last?'<p class="small muted">最近客户端：'+esc(st.last.ua)+'</p>':''),true);geoFill($('modal'));return}
-  if(a==='preview'){modal('节点预览 · '+esc(s.name),'<div id="pv"></div>',true);busy($('pv'));fetch(s.url+'?format=plain',{credentials:'omit'}).then(function(r){return r.text()}).then(function(t){var ls=t.split('\\n').filter(Boolean);$('pv').innerHTML='<p class="small">共 '+ls.length+' 个节点（预览也会计入访问统计）</p>'+ls.map(function(l){return '<div class="link">'+esc(l)+'</div>'}).join('')}).catch(function(e){fail($('pv'),e)})}
+  if(a==='preview'){modal('节点预览 · '+esc(s.name),'<div id="pv"></div>',true);var preview=$('pv');busy(preview);api('/api/subs/'+s.id+'/preview',{body:{}}).then(function(j){if(!preview.isConnected)return;var d=j.data;preview.innerHTML='<p class="small">'+(d.enabled?'已启用':'已停用')+(d.expired?' · 已到期':d.expires?' · 到期时间 '+esc(fmtTime(d.expires)):' · 无到期时间')+' · 共 '+d.lines.length+' 个节点</p>'+d.lines.map(function(l){return '<div class="link">'+esc(l)+'</div>'}).join('')}).catch(function(e){if(preview.isConnected)fail(preview,e)})}
  });
 }
 var PROTO_LABEL={vless:'Vless',vmess:'Vmess','vmess-argo':'Vmess-Argo',hysteria2:'Hy2',tuic:'Tuic',anytls:'Anytls',other:'节点'};

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { loadWorker, memoryKV, fakeCtx } from './harness.mjs';
 
-const worker = (await loadWorker()).default;
+const module = await loadWorker();
+const worker = module.default;
 const env = { ADMIN_PASSWORD: 'chart-test-password', SBYG_KV: memoryKV() };
 const page = await worker.fetch(new Request('https://panel.example/'), env, fakeCtx());
 const html = await page.text();
@@ -17,8 +18,8 @@ const sandbox = {
   requestAnimationFrame() {},
   setTimeout() {},
 };
-vm.runInNewContext(script.replace(/boot\(\);\s*\}\)\(\);\s*$/, 'globalThis.renderers={chart,serverMetrics,cycleVisual,cycleDate,cardHtml,updateSummary,csvCell,permissionText,refreshOne,rangeOf,loadLatest,releaseNotesHtml,scriptUpgradeComplete,exportCsv,fmtTime,localInput,readDateTime,trafficTimeRows,sortTrafficTimes,nicAvailable,serverMatches,groupNames,drawTraffic,parallelReads,renderGrid,scheduleRender,srvById,coreApiDetails,coreOrder,needCore,crossesCoreTemplate,upgradeErrorText,TS,S};})();'), sandbox);
-const { chart, serverMetrics, cycleVisual, cycleDate, cardHtml, updateSummary, csvCell, permissionText, refreshOne, rangeOf, loadLatest, releaseNotesHtml, scriptUpgradeComplete, exportCsv, fmtTime, localInput, readDateTime, TS, S } = sandbox.renderers;
+vm.runInNewContext(script.replace(/boot\(\);\s*\}\)\(\);\s*$/, 'globalThis.renderers={chart,serverMetrics,cycleVisual,cycleDate,cardHtml,updateSummary,csvCell,permissionText,refreshOne,rangeOf,loadLatest,releaseNotesHtml,exportCsv,fmtTime,localInput,readDateTime,trafficTimeRows,sortTrafficTimes,nicAvailable,proxyAvailable,collectionHtml,trafficPrecision,serverMatches,groupNames,drawTraffic,parallelReads,renderGrid,scheduleRender,srvById,coreApiDetails,coreOrder,needCore,crossesCoreTemplate,upgradeErrorText,TS,S};})();'), sandbox);
+const { chart, serverMetrics, cycleVisual, cycleDate, cardHtml, updateSummary, csvCell, permissionText, refreshOne, rangeOf, loadLatest, releaseNotesHtml, exportCsv, fmtTime, localInput, readDateTime, TS, S } = sandbox.renderers;
 
 S.me = { settings: { tz: 'America/New_York' } };
 const utc = Date.parse('2026-03-08T07:30:00Z');
@@ -35,6 +36,17 @@ assert.deepEqual(Array.from(await rangeOf({ range: 'yesterday' })), [Date.parse(
 assert.deepEqual(Array.from(await rangeOf({ range: '24h' })), [Date.parse('2026-03-08T16:00:00Z') / 1000, Date.parse('2026-03-09T16:00:00Z') / 1000]);
 delete sandbox.Date;
 S.me = null;
+const cycleData = { range: ['2026-12-01 00:00:00', '2027-01-01 00:00:00'],
+  total: { up: 0, down: 0, sampled: 1 }, nic: { rx: 0, tx: 0, sampled: 0, since: '2026-01-01 00:00:00' } };
+assert.equal(module.cycleUsage(cycleData, { source: 'nic', count: 'both' }).source, 'proxy');
+assert.equal(module.cycleUsage(cycleData, { source: 'nic', count: 'both' }).available, true);
+const noCycleSamples = { ...cycleData, total: { up: 0, down: 0, sampled: 0 } };
+assert.equal(module.cycleUsage(noCycleSamples, { source: 'nic', count: 'both' }).available, false);
+assert.equal(module.cycleUsage({ ...noCycleSamples, nic: { ...cycleData.nic, sampled: 1 } }, { source: 'nic', count: 'both' }).available, true);
+assert.equal(module.cycleUsage({ ...noCycleSamples, nic: { ...cycleData.nic, sampled: 1 } }, { source: 'proxy', count: 'both' }).available, false);
+const legacyCycle = { ...cycleData, total: { up: 0, down: 0 }, nic: { rx: 0, tx: 0, since: '2026-01-01 00:00:00' } };
+assert.equal(module.cycleUsage(legacyCycle, { source: 'nic', count: 'both' }).source, 'nic');
+assert.equal(module.cycleUsage(legacyCycle, { source: 'proxy', count: 'both' }).available, true);
 
 const { trafficTimeRows, sortTrafficTimes, nicAvailable } = sandbox.renderers;
 const bucket = (iso, tx = null, rx = null) => ({ t: Date.parse(iso) / 1000, up: 5, down: 10, conns: 1, ips: 1, hosts: 1, tx, rx });
@@ -153,9 +165,6 @@ sandbox.requestAnimationFrame = oldTimers.raf;
 sandbox.setTimeout = oldTimers.timeout;
 console.log('PASS one of 100 server cards is replaced on a status update, preserving focus and details; status membership reconciles');
 
-assert.equal(scriptUpgradeComplete({ agent: '1.4.6', script_version: 'v26.11.19' }, { agent: '1.4.6', script: 'v26.11.20' }), false);
-assert.equal(scriptUpgradeComplete({ agent: '1.4.6', script_version: 'v26.11.20' }, { agent: '1.4.6', script: 'v26.11.20' }), true);
-assert.equal(scriptUpgradeComplete({ agent: '1.4.6' }, { agent: '1.4.6' }), true);
 
 const { coreApiDetails, coreOrder, needCore, crossesCoreTemplate, upgradeErrorText } = sandbox.renderers;
 assert.equal(coreOrder('1.14.5', '1.14.6'), -1);
@@ -329,4 +338,41 @@ sandbox.URL.createObjectURL = (blob) => { nicCsv = blob; return 'blob:nic'; };
 exportCsv();
 assert.equal(link.download, 'traffic-nic-day.csv');
 assert.match(await nicCsv.text(), /^server,key,tx,rx,total/);
+const { collectionHtml, proxyAvailable, trafficPrecision } = sandbox.renderers;
+S.me = { settings: { tz: 'Asia/Shanghai' } };
+const committed = Date.parse('2026-12-01T00:00:00Z') / 1000;
+const gapState = { version: 1, running: true, last_commit: committed, history_since: committed - 3600,
+  paused: true, pause_since: committed + 60,
+  persisted: true, gaps: [{ start: committed + 60, end: null, precision: 'pending' }] };
+assert.match(collectionHtml({}, null, true), /采集状态未知/);
+assert.match(collectionHtml({ collection: gapState }, null, true), /采集暂停.*2026-12-01 08:01:00/);
+assert.match(collectionHtml({ collection: gapState }, null, true), /最后成功入账 2026-12-01 08:00:00/);
+assert.match(collectionHtml({ collection: gapState }, [committed, committed + 3600], false), /等待恢复后补差/);
+const recovered = { ...gapState, paused: false, pause_since: null,
+  gaps: [{ start: committed + 60, end: committed + 120, precision: 'estimated' }] };
+assert.match(collectionHtml({ collection: recovered }, [committed, committed + 3600], false), /累计计数补差，小时分布及连接归属为估算/);
+assert.doesNotMatch(collectionHtml({ collection: recovered }, [committed + 3600, committed + 7200], false), /已恢复区间/);
+assert.equal(trafficPrecision(recovered, committed, committed + 3600), 'estimated');
+assert.equal(trafficPrecision(recovered, committed + 3600, committed + 7200), '');
+assert.equal(trafficPrecision(null, committed, committed + 3600), 'unknown');
+assert.equal(trafficPrecision(recovered, committed - 7200, committed - 3600), 'unknown');
+assert.match(collectionHtml({ collection: recovered }, [committed - 7200, committed], false), /更早的完整性未知/);
+const proxyGap = { ...recovered, proxy_unavailable_since: committed + 60,
+  gaps: [{ start: committed + 60, end: null, precision: 'unknown', source: 'proxy' }] };
+assert.equal(trafficPrecision(proxyGap, committed, committed + 3600, 'proxy'), 'unknown');
+assert.equal(trafficPrecision(proxyGap, committed, committed + 3600, 'nic'), '');
+assert.match(collectionHtml({ collection: proxyGap }, null, false), /代理采集源不可用.*代理采集缺口.*代理累计差额未知/);
+assert.doesNotMatch(collectionHtml({ collection: { ...recovered, error: 'http://operator:credential@example.invalid/' } }, null, false), /credential/);
+assert.match(chart([{ key: '2026-12-01 08:00', up: 1, down: 0, precision: 'estimated' }]), /含累计补差，时点及归属为估算/);
+assert.equal(proxyAvailable({ total: { up: 0, down: 0, sampled: 1 } }), true);
+assert.equal(proxyAvailable({ total: { up: 0, down: 0, sampled: 0 } }), false);
+assert.equal(proxyAvailable({ total: { up: 0, down: 0 } }), null);
+assert.equal(trafficTimeRows([{ t: committed, up: 0, down: 0, conns: 0, proxySampled: 1 }], 'hour', 'proxy', 'Asia/Shanghai').length, 1);
+assert.equal(trafficTimeRows([{ t: committed, up: 0, down: 0, conns: 0, proxySampled: 0 }], 'hour', 'proxy', 'Asia/Shanghai').length, 0);
+assert.match(collectionHtml({ collection: { ...recovered, persisted: false, truncated: true,
+  gaps: [{ start: committed, end: committed + 60, precision: 'unknown' }] } }, null, false), /重启前后的累计差额未知/);
+assert.match(collectionHtml({ collection: { ...recovered, persisted: false, truncated: true } }, null, false), /仅保留最近 32 段.*尚未持久化/);
+S.me = { settings: { tz: 'America/New_York' } };
+assert.match(collectionHtml({ collection: recovered }, null, true), /2026-11-30 19:00:00/);
+S.me = null;
 console.log('PASS 页面脚本语法、图表、CSV 与转义、内存、周期配额/时区/缺失数据和分组汇总');

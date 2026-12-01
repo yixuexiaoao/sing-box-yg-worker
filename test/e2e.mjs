@@ -186,6 +186,9 @@ try {
   const call = (action, params) => post(`/api/servers/${id}/call`, { action, params });
   r = await call('status');
   check(r.status === 200 && r.body.data.installed && r.body.data.api.perms.length === 3 && 'traffic' in r.body.data, 'status incl. api perms + traffic info');
+  check(r.body.data.traffic.collection?.version === 1 && r.body.data.traffic.collection.running === true &&
+    typeof r.body.data.traffic.collection.paused === 'boolean' && Array.isArray(r.body.data.traffic.collection.gaps),
+    'status forwards versioned live collector state without requiring existing traffic samples');
   r = await call('logs', { limit: 100 });
   check(r.status === 200 && r.body.data.total > 0, 'logs via worker');
   r = await call('traffic', { hours: 24, group: 'ip' });
@@ -193,6 +196,9 @@ try {
   r = await call('traffic', { hours: 24, group: 'hour', timeline: true });
   check(r.status === 200 && Array.isArray(r.body.data.buckets) && r.body.data.rows.length === 0 &&
     Number.isInteger(r.body.data.nic.sampled), 'Worker forwards UTC traffic series and NIC coverage');
+  check(Number.isInteger(r.body.data.total.sampled) && r.body.data.collection?.version === 1 &&
+    r.body.data.collection.gaps.length <= 32 && r.body.data.buckets.every((bucket) => bucket.proxySampled === 0 || bucket.proxySampled === 1),
+    'Worker forwards proxy coverage and bounded collector history for empty or sampled time series');
   r = await call('logpolicy', { max_mb: 5, keep: 3, compress: true, retain_days: 7 });
   check(r.status === 200 && r.body.data.keep === 3, 'log policy via worker');
   r = await call('logprune', { start: 0, end: 1 });
