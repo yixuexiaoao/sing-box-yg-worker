@@ -180,6 +180,10 @@ try {
   // ---------- 服务器与 agent 调用
   r = await post('/api/servers', { name: 'bad', host: 'a b', port: 1, token: 'x'.repeat(20) });
   check(r.status === 400, 'invalid host rejected');
+  for (const invalid of ['443extra', 443.5, [443]]) {
+    r = await post('/api/servers', { host: '127.0.0.1', port: invalid, token });
+    check(r.status === 400, 'malformed port rejected before saving a server');
+  }
   r = await post('/api/servers', { name: '测试VPS', host: '127.0.0.1', port, path: '/e2epath', token });
   check(r.status === 200 && r.body.data.length === 1 && !('token' in r.body.data[0]), 'server added, token not exposed');
   const id = r.body.data[0].id;

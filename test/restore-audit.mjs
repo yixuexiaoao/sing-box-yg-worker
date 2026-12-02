@@ -186,6 +186,72 @@ try {
 await importing;
 console.log('PASS isolated import coordinator avoids retryable transactions, records partial writes without tokens, permits safe re-preview recovery and leaves authentication responsive');
 
+const encryptedTarget = await panel();
+const originalDataKey = 'fixture-original-data-key';
+encryptedTarget.env.DATA_KEY = originalDataKey;
+await encryptedTarget.request('/api/servers', server);
+await encryptedTarget.request('/api/servers', { ...server, host: '192.0.2.104', name: 'keep-encrypted' });
+const encryptedBefore = JSON.parse(await encryptedTarget.env.SBYG_KV.get('servers'));
+const unchangedEncrypted = (await encryptedTarget.request('/api/import/preview', { data: [server] })).data;
+assert.equal(unchangedEncrypted.updated, 0);
+for (const changedKey of ['fixture-incorrect-data-key', undefined]) {
+  encryptedTarget.env.DATA_KEY = changedKey;
+  const beforeKeyChange = structuredClone(encryptedTarget.env.SBYG_KV._map);
+  await encryptedTarget.request('/api/import/confirm', { data: [server], selected: unchangedEncrypted.selected, previewHash: unchangedEncrypted.previewHash }, 409);
+  assert.deepEqual(encryptedTarget.env.SBYG_KV._map, beforeKeyChange, 'DATA_KEY changes invalidate the exact preview before any configuration write');
+}
+encryptedTarget.env.DATA_KEY = 'fixture-incorrect-data-key';
+const unreadable = (await encryptedTarget.request('/api/import/preview', { data: [server] })).data;
+assert.match(unreadable.items[0].changes.find((change) => change.field === 'Token').before, /无法解密/);
+assert.ok(!JSON.stringify(unreadable).includes(server.token));
+assert.ok(!JSON.stringify(unreadable).includes(originalDataKey));
+const preserveUnreadable = (await encryptedTarget.request('/api/import/preview', { data: [server], selected: [] })).data;
+await encryptedTarget.request('/api/import/confirm', { data: [server], selected: [], previewHash: preserveUnreadable.previewHash });
+assert.deepEqual(JSON.parse(await encryptedTarget.env.SBYG_KV.get('servers')), encryptedBefore);
+const newEncryptedServer = { ...server, host: '192.0.2.105', name: 'new-encrypted' };
+const addEncrypted = (await encryptedTarget.request('/api/import/preview', { data: [newEncryptedServer] })).data;
+await encryptedTarget.request('/api/import/confirm', { data: [newEncryptedServer], selected: addEncrypted.selected, previewHash: addEncrypted.previewHash });
+const encryptedAfter = JSON.parse(await encryptedTarget.env.SBYG_KV.get('servers'));
+for (const saved of encryptedBefore) assert.equal(encryptedAfter.find((entry) => entry.id === saved.id).token, saved.token, 'unreadable existing ciphertext remains unchanged when adding another server');
+encryptedTarget.env.DATA_KEY = originalDataKey;
+for (const saved of encryptedBefore) assert.equal(await mod.decSecret(encryptedTarget.env, saved.token), server.token);
+
+const snapshotTarget = await panel();
+const snapshotPlan = (await snapshotTarget.request('/api/import/preview', { data: backup })).data;
+const putRecord = snapshotTarget.importState._storage.put.bind(snapshotTarget.importState._storage);
+let insertedDuringPreparation = false;
+snapshotTarget.importState._storage.put = async (key, record) => {
+  if (key.startsWith('confirmation:') && record.state === 'applying' && !insertedDuringPreparation) {
+    insertedDuringPreparation = true;
+    await snapshotTarget.request('/api/servers', { ...server, host: '192.0.2.106', name: 'concurrent-before-write' });
+  }
+  return putRecord(key, record);
+};
+const snapshotError = await snapshotTarget.request('/api/import/confirm', { data: backup, selected: snapshotPlan.selected, previewHash: snapshotPlan.previewHash }, 409);
+assert.match(snapshotError.error, /此次确认未写入/);
+assert.deepEqual((await snapshotTarget.request('/api/servers')).data.map((entry) => entry.name), ['concurrent-before-write']);
+assert.equal((await snapshotTarget.request('/api/subs')).data.length, 0);
+
+const betweenKeys = await panel();
+const betweenPlan = (await betweenKeys.request('/api/import/preview', { data: backup })).data;
+const writeKey = betweenKeys.env.SBYG_KV.put.bind(betweenKeys.env.SBYG_KV);
+let insertedBetweenKeys = false;
+betweenKeys.env.SBYG_KV.put = async (key, ...args) => {
+  await writeKey(key, ...args);
+  if (key === 'servers' && !insertedBetweenKeys) {
+    insertedBetweenKeys = true;
+    await betweenKeys.request('/api/subs', { name: 'concurrent-subscription', servers: [], custom: [] });
+  }
+};
+const betweenError = await betweenKeys.request('/api/import/confirm', { data: backup, selected: betweenPlan.selected, previewHash: betweenPlan.previewHash }, 409);
+assert.match(betweenError.error, /服务器配置已写入/);
+assert.match(betweenError.error, /已保留最新订阅/);
+assert.deepEqual((await betweenKeys.request('/api/subs')).data.map((entry) => entry.name), ['concurrent-subscription']);
+const recoveredBetween = (await betweenKeys.request('/api/import/preview', { data: backup })).data;
+await betweenKeys.request('/api/import/confirm', { data: backup, selected: recoveredBetween.selected, previewHash: recoveredBetween.previewHash });
+assert.deepEqual((await betweenKeys.request('/api/subs')).data.map((entry) => entry.name).sort(), ['concurrent-subscription', 'example']);
+console.log('PASS DATA_KEY-bound previews, explicit unreadable-token comparisons, ciphertext preservation and detection of concurrent edits before and between import writes');
+
 const adminPreview = await panel();
 await adminPreview.request('/api/subs', { name: 'disabled-expired', servers: [], custom: ['trojan://fixture@example.test:443#node'], enabled: false, expires: Date.now() - 1000 });
 const adminSub = (await adminPreview.request('/api/subs')).data[0];

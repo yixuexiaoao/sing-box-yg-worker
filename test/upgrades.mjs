@@ -84,3 +84,166 @@ assert.ok(!recent.some(b => b.id === firstIdle.id));
 await api('/api/upgrades/' + firstIdle.id, undefined, 404);
 console.log('PASS upgrade history persists batches, preserves order, serializes dispatch and checks versions before a retry');
 console.log('PASS verified rollback, uncertain responses, inactive core, changed endpoint and completed phases are distinguished');
+
+async function isolatedUpgrades() {
+  const fixture = { ADMIN_PASSWORD: crypto.randomUUID(), SBYG_KV: memoryKV() };
+  fixture.AUTH_STATE = memoryAuthState(mod, fixture);
+  await fixture.SBYG_KV.put('servers', JSON.stringify([servers[1]]));
+  let session = '';
+  async function request(path, body) {
+    const ctx = fakeCtx();
+    const response = await mod.default.fetch(new Request('https://panel.example' + path, {
+      method: body ? 'POST' : 'GET', headers: { cookie: session, 'x-sbyg': '1', 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    }), fixture, ctx);
+    await ctx.flush();
+    assert.equal(response.status, 200, path);
+    if (response.headers.has('set-cookie')) session = response.headers.get('set-cookie').split(';')[0];
+    return (await response.json()).data;
+  }
+  await request('/api/login', { password: fixture.ADMIN_PASSWORD });
+  return {
+    env: fixture, storage: fixture.AUTH_STATE._storage,
+    create: (core, ids = [servers[1].id]) => request('/api/upgrades', { kind: 'corever', ids, core }),
+    operate: (batch, mode, remote) => mod.recordedUpgrade(fixture, batch.id, servers[1].id, { step: 'core', mode }, () => {}, remote),
+  };
+}
+
+const crossBatch = await isolatedUpgrades();
+const batches = await Promise.all([crossBatch.create('1.14.6'), crossBatch.create('1.14.7')]);
+let actualVersion = initial.version, crossWrites = 0;
+async function crossRemote(srv, action, params) {
+  if (action === 'status') return { ...initial, version: actualVersion };
+  crossWrites++;
+  actualVersion = params.version;
+  return { active: true, to: actualVersion };
+}
+const crossResults = await Promise.allSettled(batches.map(batch => crossBatch.operate(batch, 'run', crossRemote)));
+assert.equal(crossResults.filter(result => result.status === 'fulfilled').length, 1);
+assert.equal(crossWrites, 1, 'different batches cannot dispatch the same server concurrently');
+const rejectedBatch = batches[crossResults.findIndex(result => result.status === 'rejected')];
+assert.equal((await crossBatch.operate(rejectedBatch, 'retry', crossRemote)).core.state, 'done');
+assert.equal(crossWrites, 2, 'a fresh preflight can perform a new operation after completion');
+
+const aliases = await isolatedUpgrades();
+const originalAliasBatch = await aliases.create('1.14.6');
+let aliasWrites = 0;
+const aliasRemote = async (srv, action) => {
+  if (action === 'status') return { ...initial };
+  aliasWrites++; throw new Error('fixture response lost');
+};
+await aliases.operate(originalAliasBatch, 'run', aliasRemote);
+const aliasServer = { ...servers[1], id: 'same-endpoint-alias' };
+await aliases.env.SBYG_KV.put('servers', JSON.stringify([servers[1], aliasServer]));
+const aliasBatch = await aliases.create('1.14.7', [aliasServer.id]);
+await assert.rejects(mod.recordedUpgrade(aliases.env, aliasBatch.id, aliasServer.id, { step: 'core', mode: 'run' }, () => {}, aliasRemote), /仍可能在执行/);
+await aliases.env.SBYG_KV.put('servers', JSON.stringify([{ ...servers[1], port: 22341 }, aliasServer]));
+const changedEndpointBatch = await aliases.create('1.14.8');
+await assert.rejects(aliases.operate(changedEndpointBatch, 'run', aliasRemote), /仍可能在执行/);
+assert.equal(aliasWrites, 1, 'server identity and endpoint aliases both share the in-flight dispatch exclusion');
+
+const staleStatus = await isolatedUpgrades();
+const staleA = await staleStatus.create('1.14.6'), staleB = await staleStatus.create('1.14.7');
+let sentA, completeA, observedB, returnB;
+const aSent = new Promise(resolve => { sentA = resolve; });
+const aComplete = new Promise(resolve => { completeA = resolve; });
+const bObserved = new Promise(resolve => { observedB = resolve; });
+const bReturn = new Promise(resolve => { returnB = resolve; });
+let staleWrites = 0, staleVersion = initial.version;
+async function remoteA(srv, action, params) {
+  if (action === 'status') return { ...initial, version: staleVersion };
+  staleWrites++; sentA(); await aComplete; staleVersion = params.version;
+  return { active: true, to: staleVersion };
+}
+async function remoteB(srv, action, params) {
+  if (action === 'status') {
+    const snapshot = { ...initial, version: staleVersion }; observedB(); await bReturn; return snapshot;
+  }
+  staleWrites++; staleVersion = params.version; return { active: true, to: staleVersion };
+}
+const sendingA = staleStatus.operate(staleA, 'run', remoteA);
+await aSent;
+const checkingB = staleStatus.operate(staleB, 'run', remoteB);
+await bObserved; completeA(); await sendingA; returnB();
+await assert.rejects(checkingB, /重新核对当前版本/);
+assert.equal(staleWrites, 1, 'a status captured during another dispatch cannot be used after its completion');
+assert.equal((await staleStatus.operate(staleB, 'retry', remoteB)).core.state, 'done');
+assert.equal(staleWrites, 2);
+
+const originalNow = Date.now;
+let fixtureNow = originalNow();
+Date.now = () => fixtureNow;
+try {
+  const uncertain = await isolatedUpgrades();
+  const unknownA = await uncertain.create('1.14.6'), unknownB = await uncertain.create('1.14.7');
+  let uncertainWrites = 0;
+  async function lost(srv, action) {
+    if (action === 'status') return { ...initial };
+    uncertainWrites++; throw new Error('fixture response lost');
+  }
+  assert.equal((await uncertain.operate(unknownA, 'run', lost)).core.state, 'unknown');
+  await assert.rejects(uncertain.operate(unknownB, 'run', lost), /仍可能在执行/);
+  assert.equal(uncertainWrites, 1);
+  let advanced = false;
+  async function expireDuringStatus(srv, action, params) {
+    if (action === 'status') {
+      if (!advanced) { advanced = true; fixtureNow += 8 * 60000; }
+      return { ...initial };
+    }
+    uncertainWrites++; return { active: true, to: params.version };
+  }
+  await assert.rejects(uncertain.operate(unknownB, 'retry', expireDuringStatus), /等待窗口已变化/);
+  assert.equal(uncertainWrites, 1);
+  assert.equal((await uncertain.operate(unknownB, 'retry', expireDuringStatus)).core.state, 'done');
+  assert.equal(uncertainWrites, 2);
+
+  const eviction = await isolatedUpgrades();
+  const evicted = await eviction.create('1.14.6');
+  await eviction.operate(evicted, 'run', async (srv, action, params) => action === 'status' ? { ...initial } : { active: true, to: params.version });
+  assert.equal((await eviction.storage.list({ prefix: 'dispatch:' })).size, 2);
+  fixtureNow += 8 * 60000;
+  const otherServer = { ...servers[1], id: 'other-server', port: 21341 };
+  await eviction.env.SBYG_KV.put('servers', JSON.stringify([servers[1], otherServer]));
+  for (let i = 0; i < 20; i++) await eviction.create('1.14.7', [otherServer.id]);
+  assert.equal(await eviction.storage.get('batch:' + evicted.id), undefined);
+  assert.equal((await eviction.storage.list({ prefix: 'dispatch:' })).size, 0, 'evicting the last referencing batch removes its dispatch generation');
+  assert.equal((await eviction.storage.list({ prefix: 'batch:', limit: 1000 })).size, 60);
+} finally { Date.now = originalNow; }
+
+const legacy = await isolatedUpgrades();
+const legacyA = await legacy.create('1.14.6'), legacyB = await legacy.create('1.14.7'), legacyC = await legacy.create('1.14.8');
+for (const batch of [legacyA, legacyB]) {
+  const key = 'batch:' + batch.id;
+  const page = await legacy.storage.get(key + ':0');
+  page[0].core = { state: 'unknown', rev: 1, sent: Date.now() };
+  await legacy.storage.put(key + ':0', page);
+  const header = await legacy.storage.get(key);
+  delete header.keepUntil;
+  await legacy.storage.put(key, header);
+}
+await legacy.storage.delete('dispatch_ready');
+let legacyWrites = 0;
+const legacyRemote = (version) => async (srv, action, params) => {
+  if (action === 'status') return { ...initial, version };
+  legacyWrites++; return { active: true, to: params.version };
+};
+await assert.rejects(legacy.operate(legacyC, 'run', legacyRemote(initial.version)), /仍可能在执行/);
+assert.equal((await legacy.storage.get('batch:' + legacyA.id)).keepUntil > Date.now(), true);
+assert.equal((await legacy.operate(legacyA, 'check', legacyRemote('1.14.6'))).core.state, 'done');
+await assert.rejects(legacy.operate(legacyC, 'retry', legacyRemote(initial.version)), /仍可能在执行/);
+assert.equal((await legacy.operate(legacyB, 'check', legacyRemote('1.14.7'))).core.state, 'done');
+assert.equal((await legacy.operate(legacyC, 'retry', legacyRemote(initial.version))).core.state, 'done');
+assert.equal(legacyWrites, 1, 'all legacy in-flight owners must be verified before a new dispatch');
+console.log('PASS cross-batch server dispatch leases, stale-preflight rejection, unknown-response waiting windows, legacy migration and bounded eviction cleanup');
+
+const wide = await isolatedUpgrades();
+const fleet = Array.from({ length: 200 }, (_, i) => ({ ...servers[0], id: 'large-' + i, port: 20000 + i }));
+await wide.env.SBYG_KV.put('servers', JSON.stringify(fleet));
+const wideBatch = await wide.create('1.14.6', fleet.map(s => s.id));
+const removeKeys = wide.storage.delete.bind(wide.storage);
+wide.storage.delete = async keys => {
+  assert.ok(!Array.isArray(keys) || keys.length <= 128);
+  return removeKeys(keys);
+};
+for (let i = 0; i < 20; i++) await wide.create('1.14.6', [fleet[0].id]);
+assert.equal(await wide.storage.get('batch:' + wideBatch.id), undefined);

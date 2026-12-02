@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.7.0';
+const VERSION = '1.7.1';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -525,12 +525,46 @@ async function upgradeLedger(env, body) {
   return result;
 }
 
+function upgradeDispatchKeys(row) {
+  return ['dispatch:server:' + row.id, 'dispatch:endpoint:' + row.endpoint];
+}
+
+async function prepareUpgradeDispatch(tx) {
+  if (await tx.get('dispatch_ready')) return;
+  const recent = await tx.get('recent') || [];
+  const locks = new Map();
+  for (const batch of recent) {
+    const key = 'batch:' + batch.id;
+    const header = await tx.get(key);
+    if (!header) continue;
+    const pages = await Promise.all(Array.from({ length: Math.ceil(header.ids.length / UPGRADE_PAGE) }, (_, i) => tx.get(key + ':' + i)));
+    const rows = pages.flat();
+    await tx.put(key + ':dispatch', [...new Set(rows.flatMap(upgradeDispatchKeys))]);
+    let keepUntil = header.keepUntil || 0;
+    for (const row of rows) for (const step of ['script', 'core']) {
+      const part = row[step];
+      if (!part || !['sending', 'checking', 'unknown'].includes(part.state) || !(part.sent + UPGRADE_RECHECK_MS > Date.now())) continue;
+      for (const dispatchKey of upgradeDispatchKeys(row)) {
+        const lock = locks.get(dispatchKey) || { generation: 1, leases: [] };
+        lock.leases.push({ id: batch.id, sid: row.id, step, until: part.sent + UPGRADE_RECHECK_MS });
+        locks.set(dispatchKey, lock);
+      }
+      keepUntil = Math.max(keepUntil, part.sent + UPGRADE_RECHECK_MS);
+    }
+    if (keepUntil !== header.keepUntil) await tx.put(key, { ...header, keepUntil });
+  }
+  for (const [dispatchKey, lock] of locks) await tx.put(dispatchKey, lock);
+  await tx.put('dispatch_ready', true);
+}
+
 async function updateUpgradeLedger(tx, b) {
+  await prepareUpgradeDispatch(tx);
   const key = 'batch:' + b.id;
   if (b.op === 'list' || b.op === 'create') {
     const recent = await tx.get('recent') || [];
     if (b.op === 'list') return recent;
     await tx.put(key, b.header);
+    await tx.put(key + ':dispatch', [...new Set(b.rows.flatMap(upgradeDispatchKeys))]);
     for (let i = 0; i < b.rows.length; i += UPGRADE_PAGE) {
       await tx.put(key + ':' + i / UPGRADE_PAGE, b.rows.slice(i, i + UPGRADE_PAGE));
     }
@@ -546,7 +580,11 @@ async function updateUpgradeLedger(tx, b) {
       if (index === 0) throw httpError(429, '现有升级批次正在执行，请稍后创建新批次');
       const [old] = recent.splice(index, 1);
       const prefix = 'batch:' + old.id;
-      await tx.delete([prefix, ...Array.from({ length: Math.ceil(old.count / UPGRADE_PAGE) }, (_, i) => prefix + ':' + i)]);
+      const dispatchKeys = await tx.get(prefix + ':dispatch') || [];
+      const remaining = new Set((await Promise.all(recent.map(batch => tx.get('batch:' + batch.id + ':dispatch')))).flat());
+      const obsolete = [prefix, prefix + ':dispatch', ...Array.from({ length: Math.ceil(old.count / UPGRADE_PAGE) }, (_, i) => prefix + ':' + i),
+        ...dispatchKeys.filter(dispatchKey => !remaining.has(dispatchKey))];
+      for (let i = 0; i < obsolete.length; i += 128) await tx.delete(obsolete.slice(i, i + 128));
     }
     await tx.put('recent', recent);
     return { ...summary, rows: b.rows.map(publicUpgradeRow) };
@@ -563,7 +601,9 @@ async function updateUpgradeLedger(tx, b) {
   const pageKey = key + ':' + Math.floor(index / UPGRADE_PAGE);
   const page = await tx.get(pageKey);
   const row = page[index % UPGRADE_PAGE];
-  if (b.op === 'item') return { batch: summary, row };
+  const dispatchKeys = upgradeDispatchKeys(row);
+  const dispatch = await Promise.all(dispatchKeys.map(async dispatchKey => await tx.get(dispatchKey) || { generation: 0, leases: [] }));
+  if (b.op === 'item') return { batch: summary, row, dispatchGenerations: dispatch.map(lock => lock.generation), dispatchObservedAt: Date.now() };
   if (!['script', 'core'].includes(b.step) || !row[b.step]) throw httpError(400, '升级步骤无效');
   if (b.op === 'observe') {
     if (row[b.step].rev === b.rev && row[b.step].state !== 'done') {
@@ -574,6 +614,23 @@ async function updateUpgradeLedger(tx, b) {
   }
   if (b.op !== 'update') throw httpError(400, '升级操作无效');
   if (row[b.step].rev !== b.rev) throw httpError(409, '该步骤状态已变更，请重新核对');
+  if (b.change.state === 'sending') {
+    if (dispatch.some((lock, index) => lock.generation !== b.dispatchGenerations?.[index])) throw httpError(409, '其他升级操作已改变该服务器，请重新核对当前版本');
+    if (dispatch.some(lock => lock.leases.some(lease => lease.until > Date.now()))) throw httpError(409, '该服务器的前一次升级仍可能在执行，请稍后核对版本');
+    if (dispatch.some(lock => lock.leases.some(lease => lease.until > b.dispatchObservedAt))) throw httpError(409, '前次升级的等待窗口已变化，请重新核对当前版本');
+    for (const [index, lock] of dispatch.entries()) {
+      lock.generation++;
+      lock.leases = [{ id: b.id, sid: b.sid, step: b.step, until: b.change.sent + UPGRADE_RECHECK_MS }];
+      await tx.put(dispatchKeys[index], lock);
+    }
+  } else if (['done', 'failed', 'rollback'].includes(b.change.state)) {
+    for (const [index, lock] of dispatch.entries()) {
+      const remaining = lock.leases.filter(lease => lease.id !== b.id || lease.sid !== b.sid || lease.step !== b.step);
+      if (remaining.length !== lock.leases.length) lock.generation++;
+      lock.leases = remaining;
+      if (lock.generation) await tx.put(dispatchKeys[index], lock);
+    }
+  }
   row[b.step] = { ...row[b.step], ...b.change, rev: b.rev + 1 };
   if (b.change.state === 'sending') await tx.put(key, { ...header, keepUntil: b.change.sent + UPGRADE_RECHECK_MS });
   await tx.put(pageKey, page);
@@ -625,7 +682,7 @@ function upgradeReached(batch, step, part, status) {
 export async function recordedUpgrade(env, id, sid, body, note, remote = callAgent) {
   const { step, mode } = body || {};
   if (!['script', 'core'].includes(step) || !['run', 'check', 'retry'].includes(mode)) throw httpError(400, '升级操作无效');
-  const { batch, row } = await upgradeLedger(env, { op: 'item', id, sid });
+  const { batch, row, dispatchGenerations, dispatchObservedAt } = await upgradeLedger(env, { op: 'item', id, sid });
   const part = row[step];
   if (!part) throw httpError(400, '该组件不在升级计划中');
   if (part.state === 'done') return publicUpgradeRow(row);
@@ -647,7 +704,8 @@ export async function recordedUpgrade(env, id, sid, body, note, remote = callAge
   }
   if (!Array.isArray(live.api?.perms) || !live.api.perms.includes('upgrade')) throw httpError(403, '权限不足，请在 VPS 的 sb → 19 中检查升级权限');
   // 多个网页同时请求同一步骤时，只有成功登记本次发送的一方能调用升级 API。
-  const claimed = await save(part.rev, { state: 'sending', sent: Date.now(), ...observation, hint: '' });
+  const claimed = await upgradeLedger(env, { op: 'update', id, sid, step, rev: part.rev, dispatchGenerations, dispatchObservedAt,
+    change: { state: 'sending', sent: Date.now(), ...observation, hint: '' } });
   const rev = claimed[step].rev;
   const action = step === 'core' ? 'coreupgrade' : 'upgrade';
   let change;
@@ -782,21 +840,25 @@ async function applyImport(env, storage, body) {
   const record = { requestHash, result, state: 'applying', phase: 'prepared', created: Date.now() };
   await storage.put(key, record);
   try {
+    const [currentServers, currentSubs] = await Promise.all([env.SBYG_KV.get('servers'), env.SBYG_KV.get('subs')]);
+    if (currentServers !== plan.rawServers || currentSubs !== plan.rawSubs) throw httpError(409, '配置已变化，此次确认未写入配置，请重新预览差异');
     if (result.added || result.updated) {
       await putServers(env, plan.servers);
       record.phase = 'servers';
       await storage.put(key, record);
     }
     if (result.subs) {
+      if (await env.SBYG_KV.get('subs') !== plan.rawSubs) throw httpError(409, (record.phase === 'servers' ? '服务器配置已写入，' : '') + '订阅配置已变化，已保留最新订阅，请重新预览差异');
       await env.SBYG_KV.put('subs', JSON.stringify(plan.subs));
       record.phase = 'subs';
     }
     record.state = 'done';
     await storage.put(key, record);
     return result;
-  } catch (_) {
+  } catch (error) {
     record.state = 'partial';
     await storage.put(key, record);
+    if (error && error.status === 409) throw error;
     throw httpError(409, record.phase === 'servers'
       ? '服务器配置已写入，后续导入未完成，请重新预览当前差异后继续导入'
       : '导入写入未完成，结果可能部分生效，请重新预览当前差异后继续导入');
@@ -1342,7 +1404,7 @@ async function serverCycle(srv, settings, now) {
 
 function validServer(s) {
   const host = String(s.host || '').trim().replace(/^\[|\]$/g, '');
-  const port = parseInt(s.port, 10);
+  const port = typeof s.port === 'string' && /^\d+$/.test(s.port.trim()) ? Number(s.port) : s.port;
   const path = String(s.path || '/api').trim();
   if (!/^[A-Za-z0-9.:-]{1,253}$/.test(host)) throw httpError(400, '服务器地址格式错误：请填写服务器的公网IP或域名');
   // Worker 只能连接公网地址：IPv4/IPv6 或带点的域名。不带点的主机名（如 VM 名称 free-e2micro）与内网地址在公网上无法连接
@@ -1352,7 +1414,7 @@ function validServer(s) {
   if (!globalThis.__SBYG_ALLOW_PRIVATE && !v4 && !v6 && !host.includes('.')) throw httpError(400, '服务器地址「' + host + '」是主机名，Worker 无法连接：请填写服务器的公网IP或域名（谷歌云在控制台「外部IP」一栏查看）');
   if (!globalThis.__SBYG_ALLOW_PRIVATE && v4 && !isPublicIp(host)) throw httpError(400, '「' + host + '」是内网IP，Worker 无法连接：请填写服务器的公网IP');
   if (!globalThis.__SBYG_ALLOW_PRIVATE && v6 && (ip.bits !== 128 || !isPublicIp(host))) throw httpError(400, '「' + host + '」不是公网IPv6地址');
-  if (!(port > 0 && port < 65536) || port === 25) throw httpError(400, '端口错误');
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || port === 25) throw httpError(400, '端口错误');
   if (!/^\/[A-Za-z0-9/_-]{0,64}$/.test(path)) throw httpError(400, 'API路径格式错误');
   return {
     name: String(s.name || host).slice(0, 64), host, port, path,
@@ -1430,7 +1492,7 @@ function importChanges(before, after, fields) {
     const previous = before && before[key];
     const next = after[key];
     if (JSON.stringify(previous) === JSON.stringify(next)) return [];
-    if (key === 'token') return [{ field, before: before ? '已设置' : '未设置', after: '已变化' }];
+    if (key === 'token') return [{ field, before: before && before.tokenError ? '无法解密，原值无法核对' : before ? '已设置' : '未设置', after: before && before.tokenError ? '使用备份 Token 替换' : '已变化' }];
     const display = (value) => value === undefined || value === null || value === '' ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value);
     return [{ field, before: display(previous), after: display(next) }];
   });
@@ -1513,7 +1575,7 @@ async function planImport(env, body, previewId = Date.now().toString(16).padStar
   }
   if (incomingSubs.length > 100) items.push({ key: 'sub:limit', kind: 'sub', name: '其余 ' + (incomingSubs.length - 100) + ' 个订阅', action: 'skip', reason: '单次最多导入 100 个订阅', changes: [], canSelect: false });
   selected.sort();
-  const previewHash = previewId + '.' + b64url(await crypto.subtle.sign('HMAC', await sessionKey(env), enc.encode(JSON.stringify([data, selected, rawServers, rawSubs, previewId]))));
+  const previewHash = previewId + '.' + b64url(await crypto.subtle.sign('HMAC', await sessionKey(env), enc.encode(JSON.stringify([data, selected, rawServers, rawSubs, previewId, env.DATA_KEY || '']))));
   const view = {
     previewHash, selected, items,
     added: items.filter((item) => item.kind === 'server' && item.action === 'add').length,
@@ -1521,7 +1583,7 @@ async function planImport(env, body, previewId = Date.now().toString(16).padStar
     subs: items.filter((item) => item.kind === 'sub' && item.action === 'add').length,
     skipped: items.filter((item) => item.action === 'skip').length,
   };
-  return { view, servers, subs };
+  return { view, servers, subs, rawServers, rawSubs };
 }
 
 // ------------------------------------------------------------------ 最新版本
@@ -1937,18 +1999,17 @@ export async function cronTick(env, now = Date.now()) {
     if (settings.monitor.enabled) for (const [ev, text] of msgs) await tgEvent(settings, ev, text);
   }
   const hourKey = 'cyc:' + Math.floor(now / 3600000);
-  if (servers.some((s) => s.cycle && s.cycle.mode !== 'off') && !(await env.SBYG_KV.get(hourKey))) {
-    await env.SBYG_KV.put(hourKey, '1', { expirationTtl: 7200 });
-    await cycleCheck(env, settings, servers, now);
+  const telegramReady = !!(settings.tg.token && settings.tg.chat);
+  if (telegramReady && settings.tg.events.cycle && servers.some((s) => s.cycle && s.cycle.mode !== 'off') && !(await env.SBYG_KV.get(hourKey))) {
+    if (await cycleCheck(env, settings, servers, now)) await env.SBYG_KV.put(hourKey, '1', { expirationTtl: 7200 });
   }
-  const wantReport = settings.tg.events.daily || (settings.tg.events.traffic && settings.trafficAlertGB > 0);
+  const wantReport = telegramReady && (settings.tg.events.daily || (settings.tg.events.traffic && settings.trafficAlertGB > 0));
   if (wantReport) {
     const day = new Date(zonedClock.wall(now, settings.tz)).toISOString().slice(0, 10);
     const midnight = Date.parse(day + 'T00:00:00Z');
     const reportAt = zonedClock.instant(midnight + settings.reportHour * 3600000, settings.tz);
-    if (now >= reportAt && now < reportAt + 3600000 && !(await env.SBYG_KV.get('report:' + day))) {
-      await env.SBYG_KV.put('report:' + day, '1', { expirationTtl: 172800 });
-      await dailyReport(env, settings, servers, midnight);
+    if (now >= reportAt && !(await env.SBYG_KV.get('report:' + day))) {
+      await dailyReport(env, settings, servers, midnight, day);
     }
   }
   // 每次最多刷新一台缓存过期的服务器节点链接，供订阅使用
@@ -1962,49 +2023,96 @@ export async function cronTick(env, now = Date.now()) {
 }
 
 async function cycleCheck(env, settings, servers, now) {
-  await mapLimit(servers.filter((s) => s.cycle && s.cycle.mode !== 'off'), 3, async (s) => {
+  const results = await mapLimit(servers.filter((s) => s.cycle && s.cycle.mode !== 'off'), 3, async (s) => {
+    let complete = true;
     let d;
-    try { d = await serverCycle(s, settings, now); } catch (_) { return; }
+    try { d = await serverCycle(s, settings, now); } catch (_) { return false; }
     const day = (t) => new Date(zonedClock.wall(t, settings.tz)).toISOString().slice(0, 10);
     const span = (x) => day(x.start) + ' ~ ' + day(x.end - 1);
     const fmtq = (x) => fmtBytes(x.used) + (x.quota ? ' / ' + fmtBytes(x.quota) + '（' + x.pct + '%）' : '');
     // 上一周期结算：每个周期只发送一次
     const pk = 'cs:' + s.id + ':' + d.prev.start;
     if (d.prev.available && !(await env.SBYG_KV.get(pk))) {
-      await env.SBYG_KV.put(pk, '1', { expirationTtl: 400 * 86400 });
-      await tgEvent(settings, 'cycle', '🧾 ' + s.name + ' 上一流量周期结算\n' + span(d.prev) + '：' + fmtq(d.prev) + '\n（↑' + fmtBytes(d.prev.up) + ' ↓' + fmtBytes(d.prev.down) + '，' + (d.prev.source === 'nic' ? '网卡流量' : '代理流量') + '）');
+      const sent = await tgSend(settings, '🧾 ' + s.name + ' 上一流量周期结算\n' + span(d.prev) + '：' + fmtq(d.prev) + '\n（↑' + fmtBytes(d.prev.up) + ' ↓' + fmtBytes(d.prev.down) + '，' + (d.prev.source === 'nic' ? '网卡流量' : '代理流量') + '）');
+      if (sent.ok) await env.SBYG_KV.put(pk, '1', { expirationTtl: 400 * 86400 });
+      else complete = false;
     }
     if (d.cur.available && d.cur.quota && d.cur.pct >= s.cycle.alertPct) {
       const ak = 'qa:' + s.id + ':' + d.cur.start + ':' + (d.cur.pct >= 100 ? 100 : s.cycle.alertPct);
       if (!(await env.SBYG_KV.get(ak))) {
-        await env.SBYG_KV.put(ak, '1', { expirationTtl: 400 * 86400 });
-        await tgEvent(settings, 'cycle', (d.cur.pct >= 100 ? '⛔ ' : '⚠️ ') + s.name + ' 本周期流量已用 ' + fmtq(d.cur) + '\n周期：' + span(d.cur));
+        const sent = await tgSend(settings, (d.cur.pct >= 100 ? '⛔ ' : '⚠️ ') + s.name + ' 本周期流量已用 ' + fmtq(d.cur) + '\n周期：' + span(d.cur));
+        if (sent.ok) await env.SBYG_KV.put(ak, '1', { expirationTtl: 400 * 86400 });
+        else complete = false;
       }
     }
+    return complete;
   });
+  return results.every(Boolean);
 }
 
-async function dailyReport(env, settings, servers, midnight) {
+// 每个键独立确认，批量读取避免为每台服务器单独查询 KV。
+async function pendingReport(env, key, enabled, servers) {
+  const pending = new Set();
+  if (!enabled || await env.SBYG_KV.get(key)) return pending;
+  for (let i = 0; i < servers.length; i += 100) {
+    const part = servers.slice(i, i + 100);
+    const sent = await env.SBYG_KV.get(part.map(s => key + ':' + s.id));
+    for (const s of part) if (!sent.get(key + ':' + s.id)) pending.add(s.id);
+  }
+  return pending;
+}
+
+async function deliverReport(env, settings, key, heading, pending, rows, field) {
+  if (!pending.size) return;
+  const groups = [];
+  let ids = [], text = heading;
+  for (const row of rows) {
+    if (!pending.has(row.id) || row[field] == null) continue;
+    const line = row[field];
+    if (line && text.length + line.length + 1 > 3900 && ids.length) {
+      groups.push({ ids, text });
+      ids = []; text = heading;
+    }
+    ids.push(row.id);
+    if (line) text += (text ? '\n' : '') + line;
+  }
+  if (ids.length) groups.push({ ids, text });
+  let remaining = pending.size;
+  for (const group of groups) {
+    if (group.text && !(await tgSend(settings, group.text)).ok) continue;
+    remaining -= group.ids.length;
+    if (!remaining) await env.SBYG_KV.put(key, '1', { expirationTtl: 172800 });
+    else await mapLimit(group.ids, 5, id => env.SBYG_KV.put(key + ':' + id, '1', { expirationTtl: 172800 }));
+  }
+}
+
+async function dailyReport(env, settings, servers, midnight, day) {
+  const dailyKey = 'report:' + day + ':daily', trafficKey = 'report:' + day + ':traffic';
+  const [daily, traffic] = await Promise.all([
+    pendingReport(env, dailyKey, settings.tg.events.daily, servers),
+    pendingReport(env, trafficKey, settings.tg.events.traffic && settings.trafficAlertGB > 0, servers),
+  ]);
+  if (!daily.size && !traffic.size) return;
   const yesterday = midnight - 86400000;
-  // 与账期相同，将跨日界的流量小时桶归入新一天。
   const start = Math.floor(zonedClock.instant(yesterday, settings.tz) / 3600000) * 3600;
   const end = Math.floor(zonedClock.instant(midnight, settings.tz) / 3600000) * 3600;
-  const lines = [];
-  const alerts = [];
-  await mapLimit(servers, 5, async (s) => {
+  const rows = await mapLimit(servers.filter(s => daily.has(s.id) || traffic.has(s.id)), 5, async s => {
+    const prefix = '• ' + s.name + '：';
     try {
       const d = await callAgent(s, 'traffic', { start, end, group: 'ip', limit: 3 }, 30000);
+      const hasSample = d.total && (Number.isFinite(d.total.sampled) ? d.total.sampled > 0 : d.enabled || d.total.up || d.total.down);
+      if (!hasSample) return { id: s.id, daily: prefix + (d.enabled ? '暂无采样数据' : '流量统计未开启'), alert: d.enabled ? null : '' };
       const total = d.total.up + d.total.down;
-      const top = d.rows.map((r) => r.key + ' ' + fmtBytes(r.up + r.down)).join('，');
-      lines.push('• ' + s.name + '：↑' + fmtBytes(d.total.up) + ' ↓' + fmtBytes(d.total.down) + (d.enabled ? '' : '（流量统计未开启）') + (top ? '\n  Top：' + top : ''));
-      if (settings.trafficAlertGB > 0 && total > settings.trafficAlertGB * 1073741824) alerts.push('⚠️ ' + s.name + ' 昨日流量 ' + fmtBytes(total) + '，超过 ' + settings.trafficAlertGB + ' GB');
+      const top = d.rows.slice(0, 3).map(r => String(r.key).slice(0, 128) + ' ' + fmtBytes(r.up + r.down)).join('，');
+      return { id: s.id,
+        daily: prefix + '↑' + fmtBytes(d.total.up) + ' ↓' + fmtBytes(d.total.down) + (d.enabled ? '' : '（当前统计已关闭）') + (top ? '\n  Top：' + top : ''),
+        alert: total > settings.trafficAlertGB * GB ? '⚠️ ' + s.name + ' 昨日流量 ' + fmtBytes(total) + '，超过 ' + settings.trafficAlertGB + ' GB' : '' };
     } catch (e) {
-      lines.push('• ' + s.name + '：获取失败（' + e.message + '）');
+      return { id: s.id, daily: prefix + '获取失败（' + String(e.message).slice(0, 180) + '）', alert: null };
     }
   });
-  const date = new Date(yesterday).toISOString().slice(0, 10);
-  if (settings.tg.events.daily) await tgSend(settings, '📊 ' + date + ' 流量日报\n' + lines.join('\n'));
-  if (alerts.length) await tgEvent(settings, 'traffic', alerts.join('\n'));
+  await deliverReport(env, settings, dailyKey, '📊 ' + new Date(yesterday).toISOString().slice(0, 10) + ' 流量日报', daily, rows, 'daily');
+  await deliverReport(env, settings, trafficKey, '', traffic, rows, 'alert');
 }
 
 function fmtBytes(n) {
