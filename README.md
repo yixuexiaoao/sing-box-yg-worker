@@ -92,11 +92,12 @@
 ```bash
 git clone https://github.com/yixuexiaoao/sing-box-yg-worker.git
 cd sing-box-yg-worker
-npx wrangler login
-npx wrangler kv namespace create SBYG_KV   # 把输出的 id 填入 wrangler.toml
-npx wrangler secret put ADMIN_PASSWORD
-npx wrangler secret put DATA_KEY           # 推荐：加密保存服务器 Token，设置后不要修改
-npx wrangler deploy                        # wrangler.toml 已包含每5分钟的 Cron 触发器
+npm ci
+npx --no wrangler login
+npx --no wrangler kv namespace create SBYG_KV   # 把输出的 id 填入 wrangler.toml
+npx --no wrangler secret put ADMIN_PASSWORD
+npx --no wrangler secret put DATA_KEY           # 推荐：加密保存服务器 Token，设置后不要修改
+npm run deploy                                 # wrangler.toml 已包含每5分钟的 Cron 触发器
 ```
 
 登录失败计数、TOTP 密钥与启用状态、验证码使用记录、会话版本存放在单例 `AuthState` Durable Object，使用 SQLite 存储事务。首次部署会通过 `auth-state-v1` 迁移创建命名空间，首次访问自动读取已有 KV 的 TOTP 配置、验证码记录与会话版本。已有登录密码、DATA_KEY 和服务器配置继续使用。部署时保留 `wrangler.toml` 中的 `durable_objects` 和 `migrations` 配置，缺少绑定会返回 503 并提示重新部署。
@@ -109,7 +110,7 @@ npx wrangler deploy                        # wrangler.toml 已包含每5分钟�
 
 1. 先按方式一的第 1、4 步创建 KV 命名空间、设置 `ADMIN_PASSWORD` 与 `DATA_KEY` 机密
 2. 把 [`wrangler.toml`](wrangler.toml) 中 `kv_namespaces` 的 `id` 改成**你自己的** KV 命名空间 ID（后台 KV 列表中可复制）
-3. Workers 和 Pages → 创建 → 导入 Git 仓库，部署命令保持 `npx wrangler deploy`
+3. Workers 和 Pages → 创建 → 导入 Git 仓库，部署命令设为 `npm ci && npm run deploy`，部署环境使用已安装安全补丁的 Node.js 24 LTS（至少 24.22.3）。
 
 > 注意：自动构建时以 `wrangler.toml` 为准，会覆盖后台手动设置的 KV 绑定、`workers_dev`、Cron 等配置；
 > ID 填错会报 `KV namespace '...' is not valid [code: 10042]`。机密变量不会被覆盖。

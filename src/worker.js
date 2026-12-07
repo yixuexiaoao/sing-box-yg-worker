@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.7.1';
+const VERSION = '1.7.2';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -189,6 +189,14 @@ async function route(request, env, ctx) {
     const params = body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? body.params : {};
     const t0 = Date.now();
     const audited = !READ_ACTIONS.includes(body.action);
+    if (body.action === 'coreupgrade') {
+      let version = String(params.version || 'latest').trim().replace(/^v/, '');
+      if (version === 'latest' || version === 'prerelease') {
+        version = (await coreVersions(AbortSignal.timeout(10000)))[version];
+      }
+      if (!coreVersionAllowed(version)) throw httpError(400, '内核版本必须至少为 ' + CORE_MIN_VERSION);
+      params.version = version;
+    }
     try {
       const needsRestart = ['reset', 'upgrade', 'coreupgrade', 'trafficon', 'trafficoff'].includes(body.action);
       const data = await agentCall(env, srv, body.action, params, needsRestart ? 300000 : 60000);
@@ -648,8 +656,10 @@ async function createUpgradeBatch(env, input) {
       !Array.isArray(input.ids) || !input.ids.length || input.ids.length > 200) throw httpError(400, '升级计划无效');
   const script = ['script', 'both'].includes(input.kind);
   const core = input.kind !== 'script';
-  if ((script && (![input.script, input.agent].every(v => typeof v === 'string' && RELEASE_NUMBER.test(v)))) ||
-      (core && (typeof input.core !== 'string' || !CORE_RE.test(input.core)))) throw httpError(400, '请重新检查目标版本');
+  if (script && ![input.script, input.agent].every(v => typeof v === 'string' && RELEASE_NUMBER.test(v))) {
+    throw httpError(400, '请重新检查目标版本');
+  }
+  if (core && !coreVersionAllowed(input.core)) throw httpError(400, '内核版本必须至少为 ' + CORE_MIN_VERSION);
   const servers = new Map((await getServers(env, false)).map(s => [s.id, s]));
   const ids = [...new Set(input.ids)];
   const rows = await Promise.all(ids.map(async id => {
@@ -686,6 +696,9 @@ export async function recordedUpgrade(env, id, sid, body, note, remote = callAge
   const part = row[step];
   if (!part) throw httpError(400, '该组件不在升级计划中');
   if (part.state === 'done') return publicUpgradeRow(row);
+  if (step === 'core' && mode !== 'check' && !coreVersionAllowed(batch.core)) {
+    throw httpError(409, '该升级计划使用了旧内核，请创建新的升级计划');
+  }
   if (step === 'core' && row.script && row.script.state !== 'done' && mode !== 'check') throw httpError(409, '请先核对脚本与 agent 的升级结果');
   const srv = await getServer(env, sid);
   if (row.endpoint !== await upgradeEndpoint(srv)) throw httpError(409, '服务器对接地址已变更，请创建新的升级计划');
@@ -1590,12 +1603,15 @@ async function planImport(env, body, previewId = Date.now().toString(16).padStar
 // 面板单独请求版本信息。缓存过期时等到更新结果，避免这一页一直显示旧版本。
 async function latestVersions(env, refresh) {
   const cached = await kvJson(env, 'latest', null);
-  if (!refresh && cached && Array.isArray(cached.releases) && Date.now() - cached.t < 1800000) return cached;
+  if (!refresh && cached && Array.isArray(cached.releases) &&
+      coreVersionAllowed(cached.core) && coreVersionAllowed(cached.corePre) && Date.now() - cached.t < 1800000) return cached;
   try {
     return await fetchLatest(env);
   } catch (e) {
     if (!cached || (refresh && !e.retryable)) throw e;
-    return { ...cached, releases: Array.isArray(cached.releases) ? cached.releases : [], stale: true, refreshError: e.message };
+    return { ...cached, core: coreVersionAllowed(cached.core) ? cached.core : CORE_MIN_VERSION,
+      corePre: coreVersionAllowed(cached.corePre) ? cached.corePre : CORE_MIN_VERSION,
+      releases: Array.isArray(cached.releases) ? cached.releases : [], stale: true, refreshError: e.message };
   }
 }
 
@@ -1658,6 +1674,7 @@ async function fetchLatest(env) {
 }
 
 const CORE_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(-(alpha|beta|rc)\.\d{1,3})?$/;
+const CORE_MIN_VERSION = '1.15.0-alpha.17';
 function coreKey(v) {
   const [main, pre] = v.split('-');
   const n = main.split('.').map(Number);
@@ -1669,19 +1686,26 @@ function cmpKey(a, b) {
   for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) - (b[i] || 0);
   return 0;
 }
+function coreVersionAllowed(v) {
+  return typeof v === 'string' && CORE_RE.test(v) && cmpKey(coreKey(v), coreKey(CORE_MIN_VERSION)) >= 0;
+}
+
 async function coreVersions(signal) {
   let vers = [];
   try {
     const r = await fetch('https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box', { signal });
     if (r.ok) vers = (await r.json()).versions || [];
   } catch (_) { /* 改用 GitHub API */ }
-  if (!vers.length) {
-    const r = await fetch('https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30', { signal, headers: { 'user-agent': 'sbyg-worker/' + VERSION } });
-    if (r.ok) vers = (await r.json()).map((x) => String(x.tag_name || '').replace(/^v/, ''));
+  if (!Array.isArray(vers) || !vers.length) {
+    vers = [];
+    try {
+      const r = await fetch('https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30', { signal, headers: { 'user-agent': 'sbyg-worker/' + VERSION } });
+      if (r.ok) vers = (await r.json()).map((x) => String(x.tag_name || '').replace(/^v/, ''));
+    } catch (_) { /* 使用固定修补版 */ }
   }
-  vers = [...new Set(vers.filter((v) => CORE_RE.test(v)))].sort((a, b) => cmpKey(coreKey(b), coreKey(a)));
-  const stable = vers.filter((v) => !v.includes('-'));
-  return { latest: stable[0] || '', prerelease: vers[0] && vers[0].includes('-') ? vers[0] : '' };
+  vers = [...new Set(vers.filter(coreVersionAllowed))].sort((a, b) => cmpKey(coreKey(b), coreKey(a)));
+  return { latest: vers.find((v) => !v.includes('-')) || CORE_MIN_VERSION,
+    prerelease: vers.find((v) => v.includes('-')) || CORE_MIN_VERSION };
 }
 
 // ------------------------------------------------------------------ IP 归属地（公开IP库，结果缓存30天）
@@ -3046,7 +3070,7 @@ function upgradeDialog(preset){
  '<input id="u-ver" placeholder="如 1.12.10 或 1.13.0-rc.1" size="20" hidden></div>'+
  '<div class="tablewrap" style="margin:8px 0"><table><thead><tr><th><input type="checkbox" id="u-all"></th><th>服务器</th><th>当前脚本</th><th>当前agent</th><th>当前内核</th><th>状态</th></tr></thead><tbody id="u-rows"></tbody></table></div>'+
  '<div class="bar"><button class="primary" id="u-go">升级所选</button><button id="u-outdated">一键升级全部需要升级的</button><button id="u-refresh">重新检查</button><button id="u-history">升级记录</button><span id="u-st" class="small muted"></span></div>'+
- '<p class="small muted">远程升级需在 VPS 的 sb → 19 → 6 单独授权。内核从 SagerNet 官方 Releases 下载，切换期间连接会中断。sbagent 1.4.12 起，同配置系列换核会校验并保留当前配置，跨越 1.10 兼容边界时会切换模板。降级可使用「指定版本」。</p>');
+ '<p class="small muted">远程升级需在 VPS 的 sb → 19 → 6 单独授权。内核从 SagerNet 官方 Releases 下载，切换期间连接会中断。sbagent 1.4.12 起，同配置系列换核会校验并保留当前配置，跨越 1.10 兼容边界时会切换模板。可指定符合安全版本要求的内核。</p>');
  var st={},latestError='',running=false;
  function what(){return val('u-what')}
  function coreTarget(){var w=what(),L=S.latest||{};return w==='core'||w==='both'?L.core:w==='corepre'?L.corePre:w==='corever'?val('u-ver'):''}
@@ -3074,7 +3098,7 @@ function upgradeDialog(preset){
   if(!dialog.isConnected)return;
   $('u-ver').hidden=what()!=='corever';
   $('u-outdated').hidden=what()==='corever';
-  $('u-latest').innerHTML=(L.script?(L.stale||latestError?'上次确认：':'GitHub 最新：')+'脚本 <b>'+esc(L.script)+'</b> · agent <b>'+esc(L.agent)+'</b>　sing-box 正式版 <b>'+esc(L.core||'-')+'</b> · 测试版 <b>'+esc(L.corePre||'-')+'</b>'+releaseNotesHtml(preset):'<span class="muted">尚未取得最新版本</span>')+(latestError?'<p class="err">版本检查失败：'+esc(latestError)+'</p>':L.stale?'<p class="err">当前显示上次确认的版本。'+esc(L.refreshError||'请稍后重新检查。')+'</p>':'');
+  $('u-latest').innerHTML=(L.script?(L.stale||latestError?'上次确认：':'GitHub 最新：')+'脚本 <b>'+esc(L.script)+'</b> · agent <b>'+esc(L.agent)+'</b>　sing-box 推荐版 <b>'+esc(L.core||'-')+'</b> · 测试版 <b>'+esc(L.corePre||'-')+'</b>'+releaseNotesHtml(preset):'<span class="muted">尚未取得最新版本</span>')+(latestError?'<p class="err">版本检查失败：'+esc(latestError)+'</p>':L.stale?'<p class="err">当前显示上次确认的版本。'+esc(L.refreshError||'请稍后重新检查。')+'</p>':'');
   $('u-rows').innerHTML=S.servers.map(function(s){var x=S.status[s.id],d=x&&x.data;var inScope=!preset||preset.includes(s.id);
    var chk=inScope&&d&&!unavailable(d)&&needs(d);
    if(what()==='script'&&preset&&inScope)chk=true;
