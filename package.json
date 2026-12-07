@@ -1,6 +1,6 @@
 {
   "name": "sing-box-yg-worker",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "Cloudflare Worker 多服务器管理面板，配合 sing-box-yg 脚本的 sbagent API 使用",
   "private": true,
   "type": "module",
@@ -8,6 +8,12 @@
     "deploy": "wrangler deploy",
     "dev": "node test/dev-server.mjs 8787",
     "test": "node test/e2e.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.1"
+  },
+  "overrides": {
+    "undici": "7.30.5"
   },
   "license": "GPL-3.0"
 }
