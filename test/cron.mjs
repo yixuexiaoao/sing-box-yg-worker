@@ -65,6 +65,8 @@ for (const [events, options] of [[{}, {}], [{ cycle: true, daily: true, traffic:
 }
 {
   const state = await fixture({});
+  // scheduled 使用真实时间，保持本例的节点缓存新鲜。
+  await state.env.SBYG_KV.put('links:server-0', JSON.stringify({ t: Date.now(), rev: 'fixture-rev' }));
   const context = fakeCtx();
   await mod.default.scheduled({}, state.env, context);
   await context.flush();

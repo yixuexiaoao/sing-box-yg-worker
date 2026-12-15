@@ -1,0 +1,51 @@
+name: Worker compatibility
+on:
+  push:
+    paths: ['src/**', 'test/**', '.github/workflows/compat.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Worker tests
+        run: |
+          node --check src/worker.js
+          for t in auth charts cron diagnostics restore-audit search transport upgrades; do
+            node "test/$t.mjs"
+          done
+      - uses: actions/checkout@v5
+        with:
+          repository: yixuexiaoao/sing-box-yg
+          ref: e2e24c5d0710a12ee4c4feef941ff908fe45039e
+          path: agent
+          persist-credentials: false
+      - name: Worker and sbagent integration
+        run: |
+          d=$(mktemp -d)
+          mkdir "$d/sbox" "$d/web"
+          cat > "$d/sbox/sb.json" <<'JSON'
+          {
+          "inbounds": [
+            {"type":"vless","tag":"vless-sb","listen_port":20001,"users":[{"uuid":"11111111-2222-3333-4444-555555555555"}],
+             "tls":{"reality":{"private_key":"test","short_id":["abcd1234"]}}},
+            {"type":"vmess","tag":"vmess-sb","listen_port":8080,"transport":{"path":"11111111-2222-3333-4444-555555555555-vm"}}
+          ],
+          "endpoints": [{"type":"ikev2-client","password":"fixture-secret"}],
+          "route": {"rules":[]}
+          }
+          JSON
+          for n in sb10 sb11; do cp "$d/sbox/sb.json" "$d/sbox/$n.json"; done
+          printf '+0000 %s INFO [1 0ms] inbound/vless[vless-sb]: inbound connection from 192.0.2.1:1234\n' "$(date -u '+%F %T')" > "$d/sbox/sing-box.log"
+          printf '+0000 %s INFO [1 0ms] inbound/vless[vless-sb]: [0] inbound connection to example.org:443\n' "$(date -u '+%F %T')" >> "$d/sbox/sing-box.log"
+          printf '#!/bin/sh\nif [ "$1" = generate ]; then echo "PrivateKey: PKnew"; echo "PublicKey: PUBnew"; fi\n' > "$d/sing-box.bat"
+          chmod +x "$d/sing-box.bat"
+          node test/e2e.mjs agent/sbagent.py "$d/sbox"

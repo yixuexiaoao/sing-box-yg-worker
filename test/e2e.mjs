@@ -80,7 +80,7 @@ globalThis.fetch = async (u, opt) => {
     return new Response(f === 'version' ? 'v99.1更新内容：\n1、新功能A\n2、修复B\n\nv26.1更新内容：\nold' : 'import os\nVERSION = "9.9.9"\n');
   }
   if (String(u).startsWith('https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box')) {
-    return new Response(JSON.stringify({ versions: ['1.15.0-alpha.2', '1.14.4', '1.15.0-alpha.10', '1.14.3', 'bad;version', '1.13.0-rc.1'] }));
+    return new Response(JSON.stringify({ versions: ['1.15.0-beta.1', '1.14.9', '1.15.0-alpha.10', '1.14.3', 'bad;version', '1.13.0-rc.1'] }));
   }
   if (String(u).startsWith('https://ipwho.is/')) {
     whoisCalls++;
@@ -190,6 +190,10 @@ try {
   const call = (action, params) => post(`/api/servers/${id}/call`, { action, params });
   r = await call('status');
   check(r.status === 200 && r.body.data.installed && r.body.data.api.perms.length === 3 && 'traffic' in r.body.data, 'status incl. api perms + traffic info');
+  if (process.env.GITHUB_ACTIONS === 'true' && fs.readFileSync(path.join(sbDir, 'sb.json'), 'utf8').includes('fixture-secret')) {
+    check(r.body.data.core_features?.['ikev2-client'] === 1 && !JSON.stringify(r.body.data).includes('fixture-secret'),
+      'IKEv2 count reaches panel without credentials');
+  }
   check(r.body.data.traffic.collection?.version === 1 && r.body.data.traffic.collection.running === true &&
     typeof r.body.data.traffic.collection.paused === 'boolean' && Array.isArray(r.body.data.traffic.collection.gaps),
     'status forwards versioned live collector state without requiring existing traffic samples');
@@ -451,7 +455,7 @@ try {
   r = await req('GET', '/api/latest');
   check(r.status === 200 && r.body.data.script === 'v99.1' && r.body.data.agent === '9.9.9' && r.body.data.notes[0] === '1、新功能A' && r.body.data.notes.length === 2, 'latest versions parsed from GitHub');
   check(r.body.data.releases.length === 2 && r.body.data.releases[1].version === 'v26.1' && r.body.data.releases[1].notes[0] === 'old', 'latest response includes all script release blocks');
-  check(r.body.data.core === '1.14.4' && r.body.data.corePre === '1.15.0-alpha.10', 'latest sing-box core versions (semver sorted, invalid tags ignored)');
+  check(r.body.data.core === '1.15.0-beta.1' && r.body.data.corePre === '1.15.0-beta.1', 'latest sing-box core versions (semver sorted, invalid tags ignored)');
   check(ghRange === null && ghEncoding === 'identity', 'sbagent version is read from a full uncompressed response');
   check(ghCacheMode === 'no-store', 'GitHub version fetch bypasses the subrequest cache');
   check(ghSignal instanceof AbortSignal, 'GitHub version fetch has a request deadline');
@@ -511,11 +515,11 @@ try {
   r = await call('upgrade');
   check(r.status === 502 && /upgrade/.test(r.body.error) && fs.readFileSync(env0.SB_SCRIPT, 'utf8').includes('# old'),
     'remote upgrade refused by default even with manage permission (no code execution via a leaked token)');
-  r = await call('coreupgrade', { version: '1.14.3' });
+  r = await call('coreupgrade', { version: '1.15.0-beta.1' });
   check(r.status === 502 && /upgrade/.test(r.body.error), 'core upgrade refused by default (needs separate upgrade permission)');
   await restartAgent(['read', 'links', 'manage', 'upgrade']);
   r = await call('coreupgrade', { version: '1.2.3;id' });
-  check(r.status === 502 && /版本格式错误/.test(r.body.error), 'core upgrade rejects malformed version even with permission');
+  check(r.status === 400 && /内核版本/.test(r.body.error), 'core upgrade rejects malformed version even with permission');
   r = await call('upgrade');
   check(r.status === 200 && r.body.data.to.agent === '9.9.9' && r.body.data.to.script === 'v99.1' && fs.readFileSync(env0.SB_SCRIPT, 'utf8').includes('echo new'), 'upgrade via panel replaces files on the server');
   r = await req('GET', '/api/audit?kind=op&limit=50');

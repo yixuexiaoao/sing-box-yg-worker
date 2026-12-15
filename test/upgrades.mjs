@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import { loadWorker, memoryKV, memoryAuthState, fakeCtx } from './harness.mjs';
 
 const mod = await loadWorker();
+const savedFetch = globalThis.fetch;
+try {
+  globalThis.fetch = async () => Response.json({ versions: ['1.14.9', '1.15.0-alpha.18'] });
+  assert.deepEqual(await mod.coreVersions(), { latest: '1.15.0-beta.1', prerelease: '1.15.0-beta.1' });
+  globalThis.fetch = async () => Response.json({ versions: ['1.16.0-beta.2', '1.15.0'] });
+  assert.deepEqual(await mod.coreVersions(), { latest: '1.15.0', prerelease: '1.16.0-beta.2' });
+} finally { globalThis.fetch = savedFetch; }
 const env = { ADMIN_PASSWORD: crypto.randomUUID(), SBYG_KV: memoryKV() };
 env.AUTH_STATE = memoryAuthState(mod, env);
 let cookie = '';

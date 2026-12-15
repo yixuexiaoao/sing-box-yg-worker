@@ -181,6 +181,9 @@ assert.equal(crossesCoreTemplate('1.14.6', '1.10.7'), true);
 assert.equal(crossesCoreTemplate('1.14.5', '1.14.6'), false);
 assert.match(upgradeErrorText('权限不足：此 Token 未授予 upgrade 权限'), /未允许远程升级/);
 assert.match(upgradeErrorText('HTTP Error 503: Backend.max_conn reached'), /下载源暂时繁忙/);
+assert.equal(coreApiDetails({ core_apis: { clash_configured: false, native_configured: false },
+  core_features: { 'ikev2-client': 1, 'masque-static': 1, 'masque-client': 2, 'tailscale': '<bad>', password: 1 } }),
+  'Clash API 未配置 · 原生 gRPC API 未配置 · IKEv2 客户端 ×1 · MASQUE 客户端 ×2 · 其中静态地址 ×1');
 assert.equal(coreApiDetails({ traffic: { enabled: true } }), '');
 assert.equal(coreApiDetails({ core_apis: { clash_configured: true, native_configured: true }, traffic: { enabled: false } }),
   'Clash API 已配置 · 原生 gRPC API 已配置');

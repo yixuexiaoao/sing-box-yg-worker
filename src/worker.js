@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.7.2';
+const VERSION = '1.8.0';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -1604,13 +1604,13 @@ async function planImport(env, body, previewId = Date.now().toString(16).padStar
 async function latestVersions(env, refresh) {
   const cached = await kvJson(env, 'latest', null);
   if (!refresh && cached && Array.isArray(cached.releases) &&
-      coreVersionAllowed(cached.core) && coreVersionAllowed(cached.corePre) && Date.now() - cached.t < 1800000) return cached;
+      recommendedOrNewer(cached.core) && recommendedOrNewer(cached.corePre) && Date.now() - cached.t < 1800000) return cached;
   try {
     return await fetchLatest(env);
   } catch (e) {
     if (!cached || (refresh && !e.retryable)) throw e;
-    return { ...cached, core: coreVersionAllowed(cached.core) ? cached.core : CORE_MIN_VERSION,
-      corePre: coreVersionAllowed(cached.corePre) ? cached.corePre : CORE_MIN_VERSION,
+    return { ...cached, core: recommendedOrNewer(cached.core) ? cached.core : CORE_RECOMMENDED,
+      corePre: recommendedOrNewer(cached.corePre) ? cached.corePre : CORE_RECOMMENDED,
       releases: Array.isArray(cached.releases) ? cached.releases : [], stale: true, refreshError: e.message };
   }
 }
@@ -1675,6 +1675,10 @@ async function fetchLatest(env) {
 
 const CORE_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(-(alpha|beta|rc)\.\d{1,3})?$/;
 const CORE_MIN_VERSION = '1.15.0-alpha.17';
+const CORE_RECOMMENDED = '1.15.0-beta.1';
+function recommendedOrNewer(v) {
+  return coreVersionAllowed(v) && cmpKey(coreKey(v), coreKey(CORE_RECOMMENDED)) >= 0;
+}
 function coreKey(v) {
   const [main, pre] = v.split('-');
   const n = main.split('.').map(Number);
@@ -1690,7 +1694,7 @@ function coreVersionAllowed(v) {
   return typeof v === 'string' && CORE_RE.test(v) && cmpKey(coreKey(v), coreKey(CORE_MIN_VERSION)) >= 0;
 }
 
-async function coreVersions(signal) {
+export async function coreVersions(signal) {
   let vers = [];
   try {
     const r = await fetch('https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box', { signal });
@@ -1703,9 +1707,9 @@ async function coreVersions(signal) {
       if (r.ok) vers = (await r.json()).map((x) => String(x.tag_name || '').replace(/^v/, ''));
     } catch (_) { /* 使用固定修补版 */ }
   }
-  vers = [...new Set(vers.filter(coreVersionAllowed))].sort((a, b) => cmpKey(coreKey(b), coreKey(a)));
-  return { latest: vers.find((v) => !v.includes('-')) || CORE_MIN_VERSION,
-    prerelease: vers.find((v) => v.includes('-')) || CORE_MIN_VERSION };
+  vers = [...new Set(vers.filter(recommendedOrNewer))].sort((a, b) => cmpKey(coreKey(b), coreKey(a)));
+  return { latest: vers.find((v) => !v.includes('-')) || CORE_RECOMMENDED,
+    prerelease: vers.find((v) => v.includes('-')) || CORE_RECOMMENDED };
 }
 
 // ------------------------------------------------------------------ IP 归属地（公开IP库，结果缓存30天）
@@ -2842,7 +2846,12 @@ function coreApiDetails(d){
  if(!flags||typeof flags.clash_configured!=='boolean'||typeof flags.native_configured!=='boolean')return '';
  var clash=flags.clash_configured?(d.traffic&&d.traffic.enabled?'sbagent 采集已配置':'已配置'):'未配置';
  var native=flags.native_configured?'已配置':'未配置';
- return 'Clash API '+clash+' · 原生 gRPC API '+native;
+ var parts=['Clash API '+clash,'原生 gRPC API '+native],f=d.core_features;
+ var labels={'ikev2-client':'IKEv2 客户端','ikev2-server':'IKEv2 服务端','ikev2-dns':'IKEv2 DNS','masque-client':'MASQUE 客户端','masque-static':'其中静态地址','tailscale':'Tailscale'};
+ if(f)Object.keys(labels).forEach(function(k){
+  if(Number.isSafeInteger(f[k])&&f[k]>0)parts.push(labels[k]+' ×'+f[k]);
+ });
+ return parts.join(' · ');
 }
 function collectionHtml(d,range,compact){
  var c=d&&d.collection;
@@ -2878,7 +2887,7 @@ function cardHtml(s){
   body='<div class="chips"><span class="chip">内核 '+esc(d.version||'未知')+'</span><span class="chip '+(tr.enabled?'okc':'')+'">流量统计 '+(tr.enabled?'开启':'关闭')+'</span></div>'+collectionHtml(tr,null,true)+upgradeHint(s,d)+serverMetrics(d)+cycleVisual(s,d)+
   '<details class="server-details" data-server-details="'+esc(s.id)+'"><summary data-server-details="'+esc(s.id)+'">系统与服务详情</summary><div class="kv"><span>系统</span><span>'+esc(d.os||'-')+' / '+esc(d.hostname)+'</span>'+
   '<span>内核</span><span>sing-box '+esc(d.version||'-')+(d.active?'':' <b class="err">未运行</b>')+(S.latest&&!S.latest.stale&&needCore(d,S.latest.core)?' <span class="chip">有新内核 '+esc(S.latest.core)+'</span>':'')+'</span>'+
-  (coreApis?'<span>内核接口配置</span><span>'+esc(coreApis)+'</span>':'')+
+  (coreApis?'<span>内核接口与端点配置</span><span>'+esc(coreApis)+'</span>':'')+
   '<span>版本</span><span>脚本 '+esc(d.script_version||'-')+' · agent '+esc(d.agent)+'</span>'+
   '<span>IP</span><span>'+esc(d.server_ip||'-')+'</span>'+
   '<span>入站协议</span><span>'+esc((d.inbounds||[]).map(function(i){return i.name+' :'+i.port}).join('、')||'—')+'</span>'+
@@ -3066,7 +3075,7 @@ function upgradeHistoryDialog(){
 }
 function upgradeDialog(preset){
  var dialog=modal('检查更新 / 升级','<div id="u-latest" class="small"></div>'+
- '<div class="bar" style="margin:8px 0"><span class="small">升级内容：</span><select id="u-what"><option value="script">sing-box-yg 脚本与 agent</option><option value="core">sing-box 内核：最新正式版</option><option value="corepre">sing-box 内核：最新测试版</option><option value="corever">sing-box 内核：指定版本</option><option value="both">脚本与 agent + 内核最新正式版</option></select>'+
+ '<div class="bar" style="margin:8px 0"><span class="small">升级内容：</span><select id="u-what"><option value="script">sing-box-yg 脚本与 agent</option><option value="core">sing-box 内核：推荐版（可能为预发布版）</option><option value="corepre">sing-box 内核：最新测试版</option><option value="corever">sing-box 内核：指定版本</option><option value="both">脚本与 agent + 内核推荐版（可能为预发布版）</option></select>'+
  '<input id="u-ver" placeholder="如 1.12.10 或 1.13.0-rc.1" size="20" hidden></div>'+
  '<div class="tablewrap" style="margin:8px 0"><table><thead><tr><th><input type="checkbox" id="u-all"></th><th>服务器</th><th>当前脚本</th><th>当前agent</th><th>当前内核</th><th>状态</th></tr></thead><tbody id="u-rows"></tbody></table></div>'+
  '<div class="bar"><button class="primary" id="u-go">升级所选</button><button id="u-outdated">一键升级全部需要升级的</button><button id="u-refresh">重新检查</button><button id="u-history">升级记录</button><span id="u-st" class="small muted"></span></div>'+
