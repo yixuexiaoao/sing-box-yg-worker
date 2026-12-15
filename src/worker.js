@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.8.0';
+const VERSION = '1.8.1';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -194,7 +194,7 @@ async function route(request, env, ctx) {
       if (version === 'latest' || version === 'prerelease') {
         version = (await coreVersions(AbortSignal.timeout(10000)))[version];
       }
-      if (!coreVersionAllowed(version)) throw httpError(400, '内核版本必须至少为 ' + CORE_MIN_VERSION);
+      if (!coreVersionAllowed(version)) throw httpError(400, '内核版本格式错误');
       params.version = version;
     }
     try {
@@ -659,7 +659,7 @@ async function createUpgradeBatch(env, input) {
   if (script && ![input.script, input.agent].every(v => typeof v === 'string' && RELEASE_NUMBER.test(v))) {
     throw httpError(400, '请重新检查目标版本');
   }
-  if (core && !coreVersionAllowed(input.core)) throw httpError(400, '内核版本必须至少为 ' + CORE_MIN_VERSION);
+  if (core && !coreVersionAllowed(input.core)) throw httpError(400, '内核版本格式错误');
   const servers = new Map((await getServers(env, false)).map(s => [s.id, s]));
   const ids = [...new Set(input.ids)];
   const rows = await Promise.all(ids.map(async id => {
@@ -697,7 +697,7 @@ export async function recordedUpgrade(env, id, sid, body, note, remote = callAge
   if (!part) throw httpError(400, '该组件不在升级计划中');
   if (part.state === 'done') return publicUpgradeRow(row);
   if (step === 'core' && mode !== 'check' && !coreVersionAllowed(batch.core)) {
-    throw httpError(409, '该升级计划使用了旧内核，请创建新的升级计划');
+    throw httpError(409, '升级计划中的内核版本格式错误，请重新创建计划');
   }
   if (step === 'core' && row.script && row.script.state !== 'done' && mode !== 'check') throw httpError(409, '请先核对脚本与 agent 的升级结果');
   const srv = await getServer(env, sid);
@@ -1604,13 +1604,13 @@ async function planImport(env, body, previewId = Date.now().toString(16).padStar
 async function latestVersions(env, refresh) {
   const cached = await kvJson(env, 'latest', null);
   if (!refresh && cached && Array.isArray(cached.releases) &&
-      recommendedOrNewer(cached.core) && recommendedOrNewer(cached.corePre) && Date.now() - cached.t < 1800000) return cached;
+      channelVersion(cached.core, CORE_STABLE) === cached.core && channelVersion(cached.corePre, CORE_PRE) === cached.corePre && Date.now() - cached.t < 1800000) return cached;
   try {
     return await fetchLatest(env);
   } catch (e) {
     if (!cached || (refresh && !e.retryable)) throw e;
-    return { ...cached, core: recommendedOrNewer(cached.core) ? cached.core : CORE_RECOMMENDED,
-      corePre: recommendedOrNewer(cached.corePre) ? cached.corePre : CORE_RECOMMENDED,
+    return { ...cached, core: channelVersion(cached.core, CORE_STABLE),
+      corePre: channelVersion(cached.corePre, CORE_PRE),
       releases: Array.isArray(cached.releases) ? cached.releases : [], stale: true, refreshError: e.message };
   }
 }
@@ -1674,10 +1674,11 @@ async function fetchLatest(env) {
 }
 
 const CORE_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(-(alpha|beta|rc)\.\d{1,3})?$/;
-const CORE_MIN_VERSION = '1.15.0-alpha.17';
-const CORE_RECOMMENDED = '1.15.0-beta.1';
-function recommendedOrNewer(v) {
-  return coreVersionAllowed(v) && cmpKey(coreKey(v), coreKey(CORE_RECOMMENDED)) >= 0;
+const CORE_STABLE = '1.14.9';
+const CORE_PRE = '1.15.0-beta.1';
+function channelVersion(v, fallback) {
+  return coreVersionAllowed(v) && v.includes('-') === fallback.includes('-') &&
+    cmpKey(coreKey(v), coreKey(fallback)) >= 0 ? v : fallback;
 }
 function coreKey(v) {
   const [main, pre] = v.split('-');
@@ -1691,7 +1692,7 @@ function cmpKey(a, b) {
   return 0;
 }
 function coreVersionAllowed(v) {
-  return typeof v === 'string' && CORE_RE.test(v) && cmpKey(coreKey(v), coreKey(CORE_MIN_VERSION)) >= 0;
+  return typeof v === 'string' && CORE_RE.test(v);
 }
 
 export async function coreVersions(signal) {
@@ -1707,9 +1708,9 @@ export async function coreVersions(signal) {
       if (r.ok) vers = (await r.json()).map((x) => String(x.tag_name || '').replace(/^v/, ''));
     } catch (_) { /* 使用固定修补版 */ }
   }
-  vers = [...new Set(vers.filter(recommendedOrNewer))].sort((a, b) => cmpKey(coreKey(b), coreKey(a)));
-  return { latest: vers.find((v) => !v.includes('-')) || CORE_RECOMMENDED,
-    prerelease: vers.find((v) => v.includes('-')) || CORE_RECOMMENDED };
+  vers = [...new Set([CORE_STABLE, CORE_PRE, ...vers.filter(coreVersionAllowed)])].sort((a, b) => cmpKey(coreKey(b), coreKey(a)));
+  return { latest: vers.find((v) => !v.includes('-')),
+    prerelease: vers.find((v) => v.includes('-')) };
 }
 
 // ------------------------------------------------------------------ IP 归属地（公开IP库，结果缓存30天）
@@ -3075,14 +3076,14 @@ function upgradeHistoryDialog(){
 }
 function upgradeDialog(preset){
  var dialog=modal('检查更新 / 升级','<div id="u-latest" class="small"></div>'+
- '<div class="bar" style="margin:8px 0"><span class="small">升级内容：</span><select id="u-what"><option value="script">sing-box-yg 脚本与 agent</option><option value="core">sing-box 内核：推荐版（可能为预发布版）</option><option value="corepre">sing-box 内核：最新测试版</option><option value="corever">sing-box 内核：指定版本</option><option value="both">脚本与 agent + 内核推荐版（可能为预发布版）</option></select>'+
+ '<div class="bar" style="margin:8px 0"><span class="small">升级内容：</span><select id="u-what"><option value="script">sing-box-yg 脚本与 agent</option><option value="core">sing-box 内核：最新正式版</option><option value="corepre">sing-box 内核：最新测试版</option><option value="corever">sing-box 内核：指定版本</option><option value="both">脚本与 agent + 内核最新正式版</option></select>'+
  '<input id="u-ver" placeholder="如 1.12.10 或 1.13.0-rc.1" size="20" hidden></div>'+
  '<div class="tablewrap" style="margin:8px 0"><table><thead><tr><th><input type="checkbox" id="u-all"></th><th>服务器</th><th>当前脚本</th><th>当前agent</th><th>当前内核</th><th>状态</th></tr></thead><tbody id="u-rows"></tbody></table></div>'+
  '<div class="bar"><button class="primary" id="u-go">升级所选</button><button id="u-outdated">一键升级全部需要升级的</button><button id="u-refresh">重新检查</button><button id="u-history">升级记录</button><span id="u-st" class="small muted"></span></div>'+
- '<p class="small muted">远程升级需在 VPS 的 sb → 19 → 6 单独授权。内核从 SagerNet 官方 Releases 下载，切换期间连接会中断。sbagent 1.4.12 起，同配置系列换核会校验并保留当前配置，跨越 1.10 兼容边界时会切换模板。可指定符合安全版本要求的内核。</p>');
+ '<p class="small muted">远程升级需在 VPS 的 sb → 19 → 6 单独授权。内核从 SagerNet 官方 Releases 下载，切换期间连接会中断。sbagent 1.4.12 起，同配置系列换核会校验并保留当前配置，跨越 1.10 兼容边界时会切换模板。手动勾选可切回正式版，一键升级不会降级。旧版本可能缺少安全修复，请先将旧版 agent 更新到 1.5.4。</p>');
  var st={},latestError='',running=false;
  function what(){return val('u-what')}
- function coreTarget(){var w=what(),L=S.latest||{};return w==='core'||w==='both'?L.core:w==='corepre'?L.corePre:w==='corever'?val('u-ver'):''}
+ function coreTarget(){var w=what(),L=S.latest||{};return w==='core'||w==='both'?L.core:w==='corepre'?L.corePre:w==='corever'?val('u-ver').trim().replace(/^v/,''):''}
  function needs(d){var w=what();if(!d)return false;if(w==='script')return needUpgrade(d);if(w==='both')return needUpgrade(d)||needCore(d,coreTarget());return needCore(d,coreTarget())}
  function unavailable(d){
   var L=S.latest||{},w=what();
@@ -3099,6 +3100,7 @@ function upgradeDialog(preset){
   if(x.error)return '<span class="err">'+esc(x.error)+'</span>';
   var reason=unavailable(x.data);
   if(reason)return '<span class="muted">'+esc(reason)+'</span>';
+  if(['core','corepre'].includes(what())&&coreOrder(coreOf(x.data),coreTarget())===1)return '<span class="muted">手动勾选可切换到较低版本</span>';
   if(needs(x.data))return '<span class="err">需要升级</span>';
   if(what()!=='script'&&coreOrder(coreOf(x.data),coreTarget())===1)return '<span class="muted">当前内核较新</span>';
   return '<span class="okc">已是目标版本</span>';
@@ -3107,7 +3109,7 @@ function upgradeDialog(preset){
   if(!dialog.isConnected)return;
   $('u-ver').hidden=what()!=='corever';
   $('u-outdated').hidden=what()==='corever';
-  $('u-latest').innerHTML=(L.script?(L.stale||latestError?'上次确认：':'GitHub 最新：')+'脚本 <b>'+esc(L.script)+'</b> · agent <b>'+esc(L.agent)+'</b>　sing-box 推荐版 <b>'+esc(L.core||'-')+'</b> · 测试版 <b>'+esc(L.corePre||'-')+'</b>'+releaseNotesHtml(preset):'<span class="muted">尚未取得最新版本</span>')+(latestError?'<p class="err">版本检查失败：'+esc(latestError)+'</p>':L.stale?'<p class="err">当前显示上次确认的版本。'+esc(L.refreshError||'请稍后重新检查。')+'</p>':'');
+  $('u-latest').innerHTML=(L.script?(L.stale||latestError?'上次确认：':'GitHub 最新：')+'脚本 <b>'+esc(L.script)+'</b> · agent <b>'+esc(L.agent)+'</b>　sing-box 正式版 <b>'+esc(L.core||'-')+'</b> · 测试版 <b>'+esc(L.corePre||'-')+'</b>'+releaseNotesHtml(preset):'<span class="muted">尚未取得最新版本</span>')+(latestError?'<p class="err">版本检查失败：'+esc(latestError)+'</p>':L.stale?'<p class="err">当前显示上次确认的版本。'+esc(L.refreshError||'请稍后重新检查。')+'</p>':'');
   $('u-rows').innerHTML=S.servers.map(function(s){var x=S.status[s.id],d=x&&x.data;var inScope=!preset||preset.includes(s.id);
    var chk=inScope&&d&&!unavailable(d)&&needs(d);
    if(what()==='script'&&preset&&inScope)chk=true;
@@ -3124,26 +3126,26 @@ function upgradeDialog(preset){
   ]).then(function(){if(dialog.isConnected){$('u-st').textContent='';draw()}})
     .finally(function(){setBusy(false)});
  }
- function run(ids){
+ function run(ids,manual){
   if(running||$('u-refresh').disabled)return;
   var list=ids.map(srvById).filter(Boolean),w=what(),ver=coreTarget();
   if(w!=='corever'&&(latestError||!S.latest||S.latest.stale))return toast('请先重新检查并确认下载源版本');
   if(w!=='script'&&!CORE_RE.test(ver||''))return toast('内核版本格式错误');
-  if(['core','corepre','both'].includes(w))list=list.filter(function(s){var d=S.status[s.id]?.data;return d&&!unavailable(d)&&needs(d)});
+  if(['core','corepre','both'].includes(w))list=list.filter(function(s){var d=S.status[s.id]?.data;return d&&!unavailable(d)&&(needs(d)||(manual&&w!=='both'&&coreOrder(coreOf(d),ver)===1))});
   if(!list.length)return toast('没有符合条件的服务器');
   var coreChanges=w==='both'?list.filter(function(s){return needCore(S.status[s.id]?.data,ver)}):w==='script'?[]:list;
   var crossing=coreChanges.some(function(s){return crossesCoreTemplate(coreOf(S.status[s.id]?.data),ver)});
-  var downgrade=w==='corever'&&coreChanges.some(function(s){return coreOrder(coreOf(S.status[s.id]?.data),ver)===1});
+  var downgrade=coreChanges.some(function(s){return coreOrder(coreOf(S.status[s.id]?.data),ver)===1});
   var label=w==='script'?'sing-box-yg 脚本':w==='both'?'脚本与 sing-box 内核 '+ver:'sing-box 内核 '+ver;
   var notes=[];
   if(w==='both')notes.push('脚本和内核分别检查，只更新需要升级的组件。');
   if(coreChanges.length)notes.push('内核切换期间连接会中断。');
   if(crossing)notes.push('跨越 1.10 兼容边界的服务器将切换配置模板。');
-  if(downgrade)notes.push('所选目标低于部分服务器的当前内核。');
+  if(downgrade)notes.push('将降级所选服务器，旧版本可能缺少安全修复或不兼容当前配置。');
   if(!confirm('对 '+list.length+' 台服务器执行 '+label+' 更新？'+(notes.length?'\\n'+notes.join('\\n'):'')))return;
   running=true;setBusy(true);
   $('u-st').textContent='升级中…';
-  api('/api/upgrades',{body:{kind:w,ids:list.map(function(s){return s.id}),script:S.latest?.script,agent:S.latest?.agent,core:ver}}).then(async function(j){
+  api('/api/upgrades',{body:{kind:downgrade?'corever':w,ids:list.map(function(s){return s.id}),script:S.latest?.script,agent:S.latest?.agent,core:ver}}).then(async function(j){
    var batch=j.data;
    var results=await parallelReads(batch.rows,3,async function(row){
     if(!dialog.isConnected)return false;
@@ -3163,7 +3165,7 @@ function upgradeDialog(preset){
  $('u-what').addEventListener('change',function(){st={};draw()});
  $('u-ver').addEventListener('input',function(){st={};draw()});
  $('u-all').addEventListener('change',function(){document.querySelectorAll('[data-u]').forEach(function(c){c.checked=checked('u-all')})});
- $('u-go').addEventListener('click',function(){run(Array.prototype.map.call(document.querySelectorAll('[data-u]:checked'),function(c){return c.getAttribute('data-u')}))});
+ $('u-go').addEventListener('click',function(){run(Array.prototype.map.call(document.querySelectorAll('[data-u]:checked'),function(c){return c.getAttribute('data-u')}),true)});
  $('u-outdated').addEventListener('click',function(){run(S.servers.filter(function(s){var x=S.status[s.id];return x&&x.data&&!unavailable(x.data)&&needs(x.data)}).map(function(s){return s.id}))});
  $('u-refresh').addEventListener('click',function(){refresh(true)});
  $('u-history').addEventListener('click',upgradeHistoryDialog);

@@ -5,7 +5,9 @@ const mod = await loadWorker();
 const savedFetch = globalThis.fetch;
 try {
   globalThis.fetch = async () => Response.json({ versions: ['1.14.9', '1.15.0-alpha.18'] });
-  assert.deepEqual(await mod.coreVersions(), { latest: '1.15.0-beta.1', prerelease: '1.15.0-beta.1' });
+  assert.deepEqual(await mod.coreVersions(), { latest: '1.14.9', prerelease: '1.15.0-beta.1' });
+  globalThis.fetch = async () => { throw new Error('offline'); };
+  assert.deepEqual(await mod.coreVersions(), { latest: '1.14.9', prerelease: '1.15.0-beta.1' });
   globalThis.fetch = async () => Response.json({ versions: ['1.16.0-beta.2', '1.15.0'] });
   assert.deepEqual(await mod.coreVersions(), { latest: '1.15.0', prerelease: '1.16.0-beta.2' });
 } finally { globalThis.fetch = savedFetch; }
@@ -30,8 +32,12 @@ const servers = Array.from({ length: 41 }, (_, i) => ({
 }));
 await env.SBYG_KV.put('servers', JSON.stringify(servers));
 const plan = { ids: servers.map(s => s.id), kind: 'both', script: 'v26.12.2', agent: '1.5.0', core: '1.15.0-alpha.17' };
-await api('/api/upgrades', { ...plan, core: '1.14.8' }, 400);
-await api('/api/servers/' + servers[0].id + '/call', { action: 'coreupgrade', params: { version: '1.10.7' } }, 400);
+await api('/api/upgrades', { ...plan, core: '../1.14.8' }, 400);
+await api('/api/servers/' + servers[0].id + '/call', { action: 'coreupgrade', params: { version: '1.10.7;id' } }, 400);
+for (const core of ['1.10.7','1.14.8','1.14.9','1.15.0-alpha.16']) {
+  const manual = await api('/api/upgrades', { ids: [servers[0].id], kind: 'corever', core });
+  assert.equal(manual.core, core);
+}
 const job = await api('/api/upgrades', plan);
 const history = await api('/api/upgrades/' + job.id);
 assert.deepEqual(history, job);
@@ -117,6 +123,17 @@ async function isolatedUpgrades() {
     operate: (batch, mode, remote) => mod.recordedUpgrade(fixture, batch.id, servers[1].id, { step: 'core', mode }, () => {}, remote),
   };
 }
+
+const switchBack = await isolatedUpgrades();
+const stable = await switchBack.create('1.14.9');
+let sentVersion;
+const switched = await switchBack.operate(stable, 'run', async (srv, action, params) => {
+  if (action === 'status') return { ...initial, version: '1.15.0-beta.1' };
+  sentVersion = params.version;
+  return { active: true, to: sentVersion };
+});
+assert.equal(sentVersion, '1.14.9');
+assert.equal(switched.core.state, 'done');
 
 const crossBatch = await isolatedUpgrades();
 const batches = await Promise.all([crossBatch.create('1.15.0-alpha.17'), crossBatch.create('1.15.0-alpha.18')]);
