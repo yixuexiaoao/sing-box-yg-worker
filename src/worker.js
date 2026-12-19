@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.8.1';
+const VERSION = '1.8.2';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -43,11 +43,21 @@ const DEFAULT_SETTINGS = {
 
 export default {
   async fetch(request, env, ctx) {
+    let response;
     try {
-      return await route(request, env, ctx);
+      response = await route(request, env, ctx);
     } catch (e) {
-      return json({ ok: false, error: (e && e.message) || String(e) }, e && e.status ? e.status : 500);
+      response = e instanceof PanelError
+        ? json({ ok: false, error: e.message }, e.status)
+        : json({ ok: false, error: '服务内部错误，请检查 Worker 运行状态' }, 500);
     }
+    // 只有明确标记的静态资源沿用公共缓存策略。
+    const headers = response.headers;
+    if (!headers.has('cache-control')) headers.set('cache-control', 'no-store');
+    headers.set('x-content-type-options', 'nosniff');
+    headers.set('referrer-policy', 'no-referrer');
+    headers.set('x-frame-options', 'DENY');
+    return response;
   },
   async scheduled(event, env, ctx) {
     ctx.waitUntil(cronTick(env).catch((e) => console.error('cron', e)));
@@ -293,8 +303,9 @@ function json(obj, status = 200, headers = {}) {
   });
 }
 
+class PanelError extends Error {}
 function httpError(status, message) {
-  const e = new Error(message);
+  const e = new PanelError(message);
   e.status = status;
   return e;
 }
@@ -2289,7 +2300,7 @@ export async function callAgent(srv, action, params, timeoutMs = 60000, openSock
     out = await unseal(JSON.parse(dec.decode(resp.body)), keys);
   } catch (e) {
     if (e.status) throw e;
-    throw httpError(502, '服务器响应无法解析：' + e.message);
+    throw httpError(502, '服务器响应无法解析，请检查 agent 版本和连接设置');
   }
   if (!out || out.rn !== nonce) throw httpError(502, '响应与请求不匹配');
   if (observe) observe('authenticated');

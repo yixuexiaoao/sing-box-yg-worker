@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: yixuexiaoao/sing-box-yg
-          ref: 2c6ff1796a0078b9a97c0e5fb9bb780efb602b81
+          ref: 84b6ca2a32a37f613056cc2565f23bb9a97ad1c2
           path: agent
           persist-credentials: false
       - name: Worker and sbagent integration

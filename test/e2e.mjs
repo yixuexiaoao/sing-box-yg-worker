@@ -131,6 +131,17 @@ const X = { 'x-sbyg': '1' };
 const post = (p, body) => req('POST', p, body, X);
 
 try {
+  for (const path of ['/sub/not-found', '/api/me', '/missing']) {
+    const res = await req('GET', path);
+    check(res.headers.get('cache-control') === 'no-store' &&
+      res.headers.get('referrer-policy') === 'no-referrer' &&
+      res.headers.get('x-content-type-options') === 'nosniff' &&
+      res.headers.get('x-frame-options') === 'DENY', 'private response headers ' + path);
+  }
+  const broken = { get ADMIN_PASSWORD() { throw new Error('fixture-internal-detail'); } };
+  const failure = await worker.fetch(new Request('https://panel.example/api/me'), broken, ctx);
+  check(failure.status === 500 && !(await failure.text()).includes('fixture-internal-detail'),
+    'unexpected errors stay private');
   // ---------- 页面与安全头
   let r = await req('GET', '/');
   const csp = r.headers.get('content-security-policy');
