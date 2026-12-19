@@ -1,11 +1,22 @@
 name: Worker compatibility
 on:
   push:
-    paths: ['src/**', 'test/**', '.github/workflows/compat.yml']
+    paths: ['package.json', 'package-lock.json', 'src/**', 'test/**', '.github/workflows/compat.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm audit --package-lock-only --ignore-scripts --audit-level=high
   worker:
     runs-on: ubuntu-latest
     timeout-minutes: 6
