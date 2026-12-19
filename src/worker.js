@@ -1685,7 +1685,7 @@ async function fetchLatest(env) {
 }
 
 const CORE_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(-(alpha|beta|rc)\.\d{1,3})?$/;
-const CORE_STABLE = '1.14.9';
+const CORE_STABLE = '1.14.10';
 const CORE_PRE = '1.15.0-beta.1';
 function channelVersion(v, fallback) {
   return coreVersionAllowed(v) && v.includes('-') === fallback.includes('-') &&
