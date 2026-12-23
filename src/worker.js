@@ -1691,7 +1691,12 @@ async function fetchLatest(env) {
     }
   };
   // GitHub 可能对 gzip 表示返回范围响应，部分压缩流无法完整解码。
-  const [ver, agent, coreNotes, core] = await Promise.all([recentCoreNotes().catch(() => ({})), get('version'), get('sbagent.py'), coreVersions(deadline).catch(() => ({}))]);
+  const [ver, agent, coreNotes, core] = await Promise.all([
+    get('version'),
+    get('sbagent.py'),
+    recentCoreNotes().catch(() => ({})),
+    coreVersions(deadline).catch(() => ({})),
+  ]);
   const releases = parseScriptReleases(ver);
   const script = releases[0]?.version || '';
   const notes = releases[0]?.notes.filter((x) => x.trim()) || [];
