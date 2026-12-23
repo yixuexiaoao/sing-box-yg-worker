@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.8.2';
+const VERSION = '1.9.0';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -1645,6 +1645,24 @@ export function parseScriptReleases(text) {
   return releases;
 }
 
+async function recentCoreNotes() {
+  const response = await fetch('https://api.github.com/repos/SagerNet/sing-box/releases?per_page=10', {
+    signal: AbortSignal.timeout(4000), headers: { 'user-agent': 'sbyg-worker/' + VERSION },
+  });
+  if (!response.ok) return {};
+  const rows = await response.json();
+  const notes = {};
+  for (const row of Array.isArray(rows) ? rows.slice(0, 10) : []) {
+    const v = String(row?.tag_name || '').replace(/^v/, '');
+    if (row?.draft || !coreVersionAllowed(v) || typeof row.body !== 'string') continue;
+    const text = row.body.slice(0, 12000).split('\n').filter(l => /^ *[-*] /.test(l))
+      .slice(0, 6).map(l => l.replace(/^ *[-*] /, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1'))
+      .join(' / ').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, 400);
+    if (text) notes[v] = text;
+  }
+  return notes;
+}
+
 async function fetchLatest(env) {
   const deadline = AbortSignal.timeout(10000);
   const get = async (f) => {
@@ -1673,13 +1691,13 @@ async function fetchLatest(env) {
     }
   };
   // GitHub 可能对 gzip 表示返回范围响应，部分压缩流无法完整解码。
-  const [ver, agent, core] = await Promise.all([get('version'), get('sbagent.py'), coreVersions(deadline).catch(() => ({}))]);
+  const [ver, agent, coreNotes, core] = await Promise.all([recentCoreNotes().catch(() => ({})), get('version'), get('sbagent.py'), coreVersions(deadline).catch(() => ({}))]);
   const releases = parseScriptReleases(ver);
   const script = releases[0]?.version || '';
   const notes = releases[0]?.notes.filter((x) => x.trim()) || [];
   const m = agent.match(/^VERSION[ \t]*=[ \t]*(["'])(\d+(?:\.\d+){1,3})\1/m);
   if (!/^v\d+(?:\.\d+){1,3}$/.test(script) || !m) throw httpError(502, 'GitHub 版本文件内容无法识别');
-  const out = { t: Date.now(), script, agent: m[2], notes, releases, core: core.latest || '', corePre: core.prerelease || '' };
+  const out = { t: Date.now(), script, agent: m[2], notes, releases, coreNotes, core: core.latest || '', corePre: core.prerelease || '' };
   await env.SBYG_KV.put('latest', JSON.stringify(out)).catch(() => {});
   return out;
 }
@@ -3004,6 +3022,30 @@ function needCore(d,target){return coreOrder(coreOf(d),target)===-1}
 function crossesCoreTemplate(current,target){
  return CORE_RE.test(current||'')&&CORE_RE.test(target||'')&&current.startsWith('1.10.')!==target.startsWith('1.10.');
 }
+function coreDiffHtml(current,target,online){
+ var order=coreOrder(current,target);
+ if(order===null)return '<span class="muted">版本待确认</span>';
+ if(order===0)return '<span class="okc">版本相同</span>';
+ var up=order<0,lo=up?current:target,hi=up?target:current;
+ var notes=Object.assign({},online||{},{"1.14.9":"iOS 和 tvOS 商店版限制 tun.loopback_address，另有常规修复。","1.14.10":"移除 CCM、OCM 服务，停止提供 32 位桌面客户端。使用这些服务的配置需先迁移。","1.15.0-alpha.17":"Tailscale 依赖更新至 1.106.3。","1.15.0-alpha.18":"支持 Tailscale 端点重新认证，无需先退出登录。","1.15.0-beta.1":"新增 IKEv2 客户端、服务端和 DNS，MASQUE 客户端支持静态隧道地址。","1.15.0-beta.2":"新增 SSTP、VPN 用户独立地址池、网关 MAC 匹配和 TLS 乱序分片，支持 CIDR 绑定地址，推出原生 Windows 客户端。","1.15.0-beta.3":"常规修复和改进，上游未列出具体项目。","1.15.0-beta.4":"新增 HTTP/2、HTTP/3 连接轮换、WireGuard 和 Tailscale 协议识别及 resolve 的 route_only。NaiveProxy 接收窗口设置有变化，quic_session_receive_window 已弃用。"});
+ var versions=Object.keys(notes).filter(function(v){
+  if(!CORE_RE.test(v)||typeof notes[v]!=='string'||coreOrder(v,lo)!==1||coreOrder(v,hi)===1)return false;
+  var prefix=v.split('-')[0]+'-';
+  return !v.includes('-')||current.startsWith(prefix)||target.startsWith(prefix);
+ }).sort(function(a,b){return coreOrder(b,a)}).slice(0,10);
+ var base='https://github.com/SagerNet/sing-box/';
+ var tip=up?'升级区间':'回退区间，较新配置可能不兼容';
+ if(crossesCoreTemplate(current,target))tip+=' · 跨越 1.10 边界将切换配置模板';
+ if(!online||!Object.keys(online).length)tip+=' · 仅内置摘要';
+ var body=versions.map(function(v){return '<p><b>'+esc(v)+'</b> '+esc(notes[v])+'</p>'}).join('');
+ if(!notes[target])body='<p>目标版本摘要暂缺，请查看官方说明。</p>'+body;
+ else if(!up)body='<p>目标版说明 · '+esc(notes[target])+'</p>'+body;
+ return '<details><summary>'+(up?'升级':'降级')+' → '+esc(target)+(target.includes('-')?'（测试版）':'（正式版）')+'</summary>'+
+  '<div style="white-space:normal;min-width:16em;max-width:34em;overflow-wrap:anywhere">'+
+  '<p class="small muted">'+tip+' · 近期记录，可能不完整</p>'+body+
+  '<a target="_blank" rel="noopener noreferrer" href="'+base+'releases/tag/v'+target+'">目标版本说明</a> · '+
+  '<a target="_blank" rel="noopener noreferrer" href="'+base+'compare/v'+lo+'...v'+hi+'">官方代码差异</a></div></details>';
+}
 function upgradeErrorText(msg){
  if(/未知操作/.test(msg))return 'agent 版本过旧，请在 VPS 上运行 sb 选择 7 升级脚本';
  if(/权限不足.*\\bupgrade\\b/.test(msg))return '该服务器未允许远程升级。可在 VPS 上运行 sb → 19 → 6 选择 4';
@@ -3089,7 +3131,7 @@ function upgradeDialog(preset){
  var dialog=modal('检查更新 / 升级','<div id="u-latest" class="small"></div>'+
  '<div class="bar" style="margin:8px 0"><span class="small">升级内容：</span><select id="u-what"><option value="script">sing-box-yg 脚本与 agent</option><option value="core">sing-box 内核：最新正式版</option><option value="corepre">sing-box 内核：最新测试版</option><option value="corever">sing-box 内核：指定版本</option><option value="both">脚本与 agent + 内核最新正式版</option></select>'+
  '<input id="u-ver" placeholder="如 1.12.10 或 1.13.0-rc.1" size="20" hidden></div>'+
- '<div class="tablewrap" style="margin:8px 0"><table><thead><tr><th><input type="checkbox" id="u-all"></th><th>服务器</th><th>当前脚本</th><th>当前agent</th><th>当前内核</th><th>状态</th></tr></thead><tbody id="u-rows"></tbody></table></div>'+
+ '<div class="tablewrap" style="margin:8px 0"><table><thead><tr><th><input type="checkbox" id="u-all"></th><th>服务器</th><th>当前脚本</th><th>当前agent</th><th>当前内核</th><th id="u-diff-title">内核差异</th><th>状态</th></tr></thead><tbody id="u-rows"></tbody></table></div>'+
  '<div class="bar"><button class="primary" id="u-go">升级所选</button><button id="u-outdated">一键升级全部需要升级的</button><button id="u-refresh">重新检查</button><button id="u-history">升级记录</button><span id="u-st" class="small muted"></span></div>'+
  '<p class="small muted">远程升级需在 VPS 的 sb → 19 → 6 单独授权。内核从 SagerNet 官方 Releases 下载，切换期间连接会中断。sbagent 1.4.12 起，同配置系列换核会校验并保留当前配置，跨越 1.10 兼容边界时会切换模板。手动勾选可切回正式版，一键升级不会降级。旧版本可能缺少安全修复，请先将旧版 agent 更新到 1.5.4。</p>');
  var st={},latestError='',running=false;
@@ -3121,10 +3163,12 @@ function upgradeDialog(preset){
   $('u-ver').hidden=what()!=='corever';
   $('u-outdated').hidden=what()==='corever';
   $('u-latest').innerHTML=(L.script?(L.stale||latestError?'上次确认：':'GitHub 最新：')+'脚本 <b>'+esc(L.script)+'</b> · agent <b>'+esc(L.agent)+'</b>　sing-box 正式版 <b>'+esc(L.core||'-')+'</b> · 测试版 <b>'+esc(L.corePre||'-')+'</b>'+releaseNotesHtml(preset):'<span class="muted">尚未取得最新版本</span>')+(latestError?'<p class="err">版本检查失败：'+esc(latestError)+'</p>':L.stale?'<p class="err">当前显示上次确认的版本。'+esc(L.refreshError||'请稍后重新检查。')+'</p>':'');
+  var preview=what()==='script'?L.core:coreTarget();
+  $('u-diff-title').textContent=what()==='script'?'正式版对比（仅预览）':'内核差异';
   $('u-rows').innerHTML=S.servers.map(function(s){var x=S.status[s.id],d=x&&x.data;var inScope=!preset||preset.includes(s.id);
    var chk=inScope&&d&&!unavailable(d)&&needs(d);
    if(what()==='script'&&preset&&inScope)chk=true;
-   return '<tr><td><input type="checkbox" data-u="'+esc(s.id)+'"'+(chk?' checked':'')+'></td><td>'+esc(s.name)+(s.group?' <span class="small muted">'+esc(s.group)+'</span>':'')+'</td><td>'+esc(d?d.script_version||'-':'-')+'</td><td>'+esc(d?d.agent:'-')+'</td><td>'+esc(coreOf(d)||'-')+'</td><td id="u-s-'+esc(s.id)+'">'+(st[s.id]||rowState(s))+'</td></tr>'}).join('');
+   return '<tr><td><input type="checkbox" data-u="'+esc(s.id)+'"'+(chk?' checked':'')+'></td><td>'+esc(s.name)+(s.group?' <span class="small muted">'+esc(s.group)+'</span>':'')+'</td><td>'+esc(d?d.script_version||'-':'-')+'</td><td>'+esc(d?d.agent:'-')+'</td><td>'+esc(coreOf(d)||'-')+'</td><td>'+coreDiffHtml(coreOf(d),preview,L.coreNotes)+'</td><td id="u-s-'+esc(s.id)+'">'+(st[s.id]||rowState(s))+'</td></tr>'}).join('');
  }
  function setBusy(disabled){
   if(dialog.isConnected)['u-refresh','u-go','u-outdated'].forEach(function(id){$(id).disabled=disabled});

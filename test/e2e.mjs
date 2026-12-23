@@ -79,6 +79,8 @@ globalThis.fetch = async (u, opt) => {
     if (ghBadVersion) return new Response('unknown version');
     return new Response(f === 'version' ? 'v99.1更新内容：\n1、新功能A\n2、修复B\n\nv26.1更新内容：\nold' : 'import os\nVERSION = "9.9.9"\n');
   }
+  if (String(u).endsWith('/SagerNet/sing-box/releases?per_page=10')) return Response.json([
+    { tag_name: 'v1.14.10', body: '* public notes' }, { tag_name: 'v1.14.11', draft: true, body: '* hidden' }]);
   if (String(u).startsWith('https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box')) {
     return new Response(JSON.stringify({ versions: ['1.15.0-beta.1', '1.14.9', '1.15.0-alpha.10', '1.14.3', 'bad;version', '1.13.0-rc.1'] }));
   }
@@ -466,6 +468,7 @@ try {
   r = await req('GET', '/api/latest');
   check(r.status === 200 && r.body.data.script === 'v99.1' && r.body.data.agent === '9.9.9' && r.body.data.notes[0] === '1、新功能A' && r.body.data.notes.length === 2, 'latest versions parsed from GitHub');
   check(r.body.data.releases.length === 2 && r.body.data.releases[1].version === 'v26.1' && r.body.data.releases[1].notes[0] === 'old', 'latest response includes all script release blocks');
+  check(r.body.data.coreNotes['1.14.10'] === 'public notes' && !r.body.data.coreNotes['1.14.11'], 'released core summaries only');
   check(r.body.data.core === '1.14.10' && r.body.data.corePre === '1.15.0-beta.1', 'latest sing-box core versions (semver sorted, invalid tags ignored)');
   check(ghRange === null && ghEncoding === 'identity', 'sbagent version is read from a full uncompressed response');
   check(ghCacheMode === 'no-store', 'GitHub version fetch bypasses the subrequest cache');

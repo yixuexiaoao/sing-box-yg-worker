@@ -18,7 +18,7 @@ const sandbox = {
   requestAnimationFrame() {},
   setTimeout() {},
 };
-vm.runInNewContext(script.replace(/boot\(\);\s*\}\)\(\);\s*$/, 'globalThis.renderers={chart,serverMetrics,cycleVisual,cycleDate,cardHtml,updateSummary,csvCell,permissionText,refreshOne,rangeOf,loadLatest,releaseNotesHtml,exportCsv,fmtTime,localInput,readDateTime,trafficTimeRows,sortTrafficTimes,nicAvailable,proxyAvailable,collectionHtml,trafficPrecision,serverMatches,groupNames,drawTraffic,parallelReads,renderGrid,scheduleRender,srvById,coreApiDetails,coreOrder,needCore,crossesCoreTemplate,upgradeErrorText,TS,S};})();'), sandbox);
+vm.runInNewContext(script.replace(/boot\(\);\s*\}\)\(\);\s*$/, 'globalThis.renderers={chart,serverMetrics,cycleVisual,cycleDate,cardHtml,updateSummary,csvCell,permissionText,refreshOne,rangeOf,loadLatest,releaseNotesHtml,exportCsv,fmtTime,localInput,readDateTime,trafficTimeRows,sortTrafficTimes,nicAvailable,proxyAvailable,collectionHtml,trafficPrecision,serverMatches,groupNames,drawTraffic,parallelReads,renderGrid,scheduleRender,srvById,coreApiDetails,coreDiffHtml,coreOrder,needCore,crossesCoreTemplate,upgradeErrorText,TS,S};})();'), sandbox);
 const { chart, serverMetrics, cycleVisual, cycleDate, cardHtml, updateSummary, csvCell, permissionText, refreshOne, rangeOf, loadLatest, releaseNotesHtml, exportCsv, fmtTime, localInput, readDateTime, TS, S } = sandbox.renderers;
 
 S.me = { settings: { tz: 'America/New_York' } };
@@ -167,6 +167,19 @@ console.log('PASS one of 100 server cards is replaced on a status update, preser
 
 
 const { coreApiDetails, coreOrder, needCore, crossesCoreTemplate, upgradeErrorText } = sandbox.renderers;
+const diff = sandbox.renderers.coreDiffHtml;
+assert.match(diff('1.14.10','1.14.10'), /版本相同/);
+assert.match(diff('', '1.14.10'), /待确认/);
+const stableDiff = diff('1.14.9','1.14.11',{'1.14.11':'<bad>', '1.14.11-beta.1':'skip me'});
+assert.match(stableDiff, /移除 CCM/);
+assert.match(stableDiff, /&lt;bad&gt;/);
+assert.doesNotMatch(stableDiff, /skip me|<bad>/);
+const back = diff('1.15.0-beta.4','1.15.0-beta.2');
+assert.match(back, /降级/);
+assert.match(back, /route_only/);
+assert.doesNotMatch(back, /IKEv2/);
+assert.match(diff('1.10.7','1.14.10'),/切换配置模板/);
+assert.match(diff('1.14.10','1.15.0-beta.4'), /IKEv2/);
 assert.equal(coreOrder('1.14.5', '1.14.6'), -1);
 assert.equal(coreOrder('1.14.6', '1.14.6'), 0);
 assert.equal(coreOrder('1.15.0-alpha.2', '1.14.6'), 1);
