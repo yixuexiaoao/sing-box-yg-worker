@@ -18,7 +18,7 @@ const sandbox = {
   requestAnimationFrame() {},
   setTimeout() {},
 };
-vm.runInNewContext(script.replace(/boot\(\);\s*\}\)\(\);\s*$/, 'globalThis.renderers={chart,serverMetrics,cycleVisual,cycleDate,cardHtml,updateSummary,csvCell,permissionText,refreshOne,rangeOf,loadLatest,releaseNotesHtml,exportCsv,fmtTime,localInput,readDateTime,trafficTimeRows,sortTrafficTimes,nicAvailable,proxyAvailable,collectionHtml,trafficPrecision,serverMatches,groupNames,drawTraffic,parallelReads,renderGrid,scheduleRender,srvById,coreApiDetails,coreDiffHtml,coreOrder,needCore,crossesCoreTemplate,upgradeErrorText,TS,S};})();'), sandbox);
+vm.runInNewContext(script.replace(/boot\(\);\s*\}\)\(\);\s*$/, 'globalThis.renderers={chart,serverMetrics,cycleVisual,cycleDate,cardHtml,updateSummary,csvCell,permissionText,refreshOne,rangeOf,loadLatest,releaseNotesHtml,exportCsv,fmtTime,localInput,readDateTime,trafficTimeRows,sortTrafficTimes,nicAvailable,proxyAvailable,collectionHtml,trafficPrecision,serverMatches,groupNames,drawTraffic,parallelReads,renderGrid,scheduleRender,srvById,coreApiDetails,coreMigrationTip,coreDiffHtml,coreOrder,needCore,crossesCoreTemplate,upgradeErrorText,TS,S};})();'), sandbox);
 const { chart, serverMetrics, cycleVisual, cycleDate, cardHtml, updateSummary, csvCell, permissionText, refreshOne, rangeOf, loadLatest, releaseNotesHtml, exportCsv, fmtTime, localInput, readDateTime, TS, S } = sandbox.renderers;
 
 S.me = { settings: { tz: 'America/New_York' } };
@@ -170,10 +170,16 @@ const { coreApiDetails, coreOrder, needCore, crossesCoreTemplate, upgradeErrorTe
 const diff = sandbox.renderers.coreDiffHtml;
 assert.match(diff('1.14.10','1.14.10'), /版本相同/);
 assert.match(diff('', '1.14.10'), /待确认/);
-const stableDiff = diff('1.14.9','1.14.11',{'1.14.11':'<bad>', '1.14.11-beta.1':'skip me'});
+const stableDiff = diff('1.14.9','1.14.12',{'1.14.12':'<bad>', '1.14.11-beta.1':'skip me'});
 assert.match(stableDiff, /移除 CCM/);
 assert.match(stableDiff, /&lt;bad&gt;/);
 assert.doesNotMatch(stableDiff, /skip me|<bad>/);
+const tip = sandbox.renderers.coreMigrationTip;
+assert.equal(tip(undefined,'1.15.0-beta.6'),'');
+assert.equal(tip({'wg-legacy':1},'1.14.11'),'');
+assert.match(tip({'wg-tagged':1},'1.14.11'),/对端标签/);
+assert.match(tip({'masque-legacy':1},'1.15.0-beta.5'),/反转/);
+assert.match(diff('1.15.0-beta.4','1.15.0-beta.6'),/allowed_ips/);
 const back = diff('1.15.0-beta.4','1.15.0-beta.2');
 assert.match(back, /降级/);
 assert.match(back, /route_only/);

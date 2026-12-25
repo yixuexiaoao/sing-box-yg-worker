@@ -4,7 +4,7 @@
 // 与服务器通信：cloudflare:sockets 直连 IP:端口，报文 AES-256-CBC + HMAC-SHA256 加密签名，带时间戳与 nonce 防重放
 import { connect } from 'cloudflare:sockets';
 
-const VERSION = '1.9.0';
+const VERSION = '1.10.0';
 // 服务器升级以此仓库为准（与 sbagent 内置的升级地址一致）
 const UPSTREAM = 'https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main';
 const GB = 1073741824;
@@ -1708,8 +1708,8 @@ async function fetchLatest(env) {
 }
 
 const CORE_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(-(alpha|beta|rc)\.\d{1,3})?$/;
-const CORE_STABLE = '1.14.10';
-const CORE_PRE = '1.15.0-beta.1';
+const CORE_STABLE = '1.14.11';
+const CORE_PRE = '1.15.0-beta.6';
 function channelVersion(v, fallback) {
   return coreVersionAllowed(v) && v.includes('-') === fallback.includes('-') &&
     cmpKey(coreKey(v), coreKey(fallback)) >= 0 ? v : fallback;
@@ -2882,7 +2882,7 @@ function coreApiDetails(d){
  var clash=flags.clash_configured?(d.traffic&&d.traffic.enabled?'sbagent 采集已配置':'已配置'):'未配置';
  var native=flags.native_configured?'已配置':'未配置';
  var parts=['Clash API '+clash,'原生 gRPC API '+native],f=d.core_features;
- var labels={'ikev2-client':'IKEv2 客户端','ikev2-server':'IKEv2 服务端','ikev2-dns':'IKEv2 DNS','masque-client':'MASQUE 客户端','masque-static':'其中静态地址','tailscale':'Tailscale'};
+ var labels={'ikev2-client':'IKEv2 客户端','ikev2-server':'IKEv2 服务端','ikev2-dns':'IKEv2 DNS','masque-client':'MASQUE 客户端','masque-static':'其中静态地址','tailscale':'Tailscale','wg-tagged':'WireGuard 已命名对端','wg-legacy':'WireGuard 旧路由','ts-custom':'Tailscale 自定义连接','masque-legacy':'MASQUE 旧字段'};
  if(f)Object.keys(labels).forEach(function(k){
   if(Number.isSafeInteger(f[k])&&f[k]>0)parts.push(labels[k]+' ×'+f[k]);
  });
@@ -3027,12 +3027,22 @@ function needCore(d,target){return coreOrder(coreOf(d),target)===-1}
 function crossesCoreTemplate(current,target){
  return CORE_RE.test(current||'')&&CORE_RE.test(target||'')&&current.startsWith('1.10.')!==target.startsWith('1.10.');
 }
+function coreMigrationTip(features,target){
+ if(!features||!CORE_RE.test(target||''))return '';
+ var newer=coreOrder(target,'1.15.0-beta.5')>=0, tips=[];
+ function has(k){return Number.isSafeInteger(features[k])&&features[k]>0}
+ if(newer&&has('wg-legacy'))tips.push('allowed_ips 已弃用，YG 默认单对端可随新版 agent 换核迁移，自定义路由需手动检查');
+ if(newer&&has('masque-legacy'))tips.push('请将 capsule_include_context_id 改为 disable_capsule_context_id 并反转布尔值');
+ if(!newer&&has('wg-tagged'))tips.push('目标版本不支持 WireGuard 对端标签');
+ if(!newer&&has('ts-custom'))tips.push('请核对目标版本的 Tailscale DERP 和拨号配置');
+ return tips.length?'<div class="small err">'+esc(tips.join('。'))+'</div>':'';
+}
 function coreDiffHtml(current,target,online){
  var order=coreOrder(current,target);
  if(order===null)return '<span class="muted">版本待确认</span>';
  if(order===0)return '<span class="okc">版本相同</span>';
  var up=order<0,lo=up?current:target,hi=up?target:current;
- var notes=Object.assign({},online||{},{"1.14.9":"iOS 和 tvOS 商店版限制 tun.loopback_address，另有常规修复。","1.14.10":"移除 CCM、OCM 服务，停止提供 32 位桌面客户端。使用这些服务的配置需先迁移。","1.15.0-alpha.17":"Tailscale 依赖更新至 1.106.3。","1.15.0-alpha.18":"支持 Tailscale 端点重新认证，无需先退出登录。","1.15.0-beta.1":"新增 IKEv2 客户端、服务端和 DNS，MASQUE 客户端支持静态隧道地址。","1.15.0-beta.2":"新增 SSTP、VPN 用户独立地址池、网关 MAC 匹配和 TLS 乱序分片，支持 CIDR 绑定地址，推出原生 Windows 客户端。","1.15.0-beta.3":"常规修复和改进，上游未列出具体项目。","1.15.0-beta.4":"新增 HTTP/2、HTTP/3 连接轮换、WireGuard 和 Tailscale 协议识别及 resolve 的 route_only。NaiveProxy 接收窗口设置有变化，quic_session_receive_window 已弃用。"});
+ var notes=Object.assign({},online||{},{"1.14.11":"常规修复和改进，上游未列出具体项目。","1.15.0-beta.5":"WireGuard 支持按 peer 选对端，allowed_ips 已弃用。Tailscale 支持按引用选出口及自定义 DERP。MASQUE 服务端增加用户路由授权，客户端改用 disable_capsule_context_id。OpenConnect 新增 F5 SAML，Tailcat 的 DERP 配置有变化。","1.15.0-beta.6":"常规修复和改进，上游未列出具体项目。","1.14.9":"iOS 和 tvOS 商店版限制 tun.loopback_address，另有常规修复。","1.14.10":"移除 CCM、OCM 服务，停止提供 32 位桌面客户端。使用这些服务的配置需先迁移。","1.15.0-alpha.17":"Tailscale 依赖更新至 1.106.3。","1.15.0-alpha.18":"支持 Tailscale 端点重新认证，无需先退出登录。","1.15.0-beta.1":"新增 IKEv2 客户端、服务端和 DNS，MASQUE 客户端支持静态隧道地址。","1.15.0-beta.2":"新增 SSTP、VPN 用户独立地址池、网关 MAC 匹配和 TLS 乱序分片，支持 CIDR 绑定地址，推出原生 Windows 客户端。","1.15.0-beta.3":"常规修复和改进，上游未列出具体项目。","1.15.0-beta.4":"新增 HTTP/2、HTTP/3 连接轮换、WireGuard 和 Tailscale 协议识别及 resolve 的 route_only。NaiveProxy 接收窗口设置有变化，quic_session_receive_window 已弃用。"});
  var versions=Object.keys(notes).filter(function(v){
   if(!CORE_RE.test(v)||typeof notes[v]!=='string'||coreOrder(v,lo)!==1||coreOrder(v,hi)===1)return false;
   var prefix=v.split('-')[0]+'-';
@@ -3170,10 +3180,17 @@ function upgradeDialog(preset){
   $('u-latest').innerHTML=(L.script?(L.stale||latestError?'上次确认：':'GitHub 最新：')+'脚本 <b>'+esc(L.script)+'</b> · agent <b>'+esc(L.agent)+'</b>　sing-box 正式版 <b>'+esc(L.core||'-')+'</b> · 测试版 <b>'+esc(L.corePre||'-')+'</b>'+releaseNotesHtml(preset):'<span class="muted">尚未取得最新版本</span>')+(latestError?'<p class="err">版本检查失败：'+esc(latestError)+'</p>':L.stale?'<p class="err">当前显示上次确认的版本。'+esc(L.refreshError||'请稍后重新检查。')+'</p>':'');
   var preview=what()==='script'?L.core:coreTarget();
   $('u-diff-title').textContent=what()==='script'?'正式版对比（仅预览）':'内核差异';
+  // 复用同一版本的发布说明，逐台计算配置提醒。
+  var comparisons=new Map();
+  function previewFor(d){
+   var current=coreOf(d);
+   if(!comparisons.has(current))comparisons.set(current,coreDiffHtml(current,preview,L.coreNotes));
+   return comparisons.get(current)+coreMigrationTip(d&&d.core_features,preview);
+  }
   $('u-rows').innerHTML=S.servers.map(function(s){var x=S.status[s.id],d=x&&x.data;var inScope=!preset||preset.includes(s.id);
    var chk=inScope&&d&&!unavailable(d)&&needs(d);
    if(what()==='script'&&preset&&inScope)chk=true;
-   return '<tr><td><input type="checkbox" data-u="'+esc(s.id)+'"'+(chk?' checked':'')+'></td><td>'+esc(s.name)+(s.group?' <span class="small muted">'+esc(s.group)+'</span>':'')+'</td><td>'+esc(d?d.script_version||'-':'-')+'</td><td>'+esc(d?d.agent:'-')+'</td><td>'+esc(coreOf(d)||'-')+'</td><td>'+coreDiffHtml(coreOf(d),preview,L.coreNotes)+'</td><td id="u-s-'+esc(s.id)+'">'+(st[s.id]||rowState(s))+'</td></tr>'}).join('');
+   return '<tr><td><input type="checkbox" data-u="'+esc(s.id)+'"'+(chk?' checked':'')+'></td><td>'+esc(s.name)+(s.group?' <span class="small muted">'+esc(s.group)+'</span>':'')+'</td><td>'+esc(d?d.script_version||'-':'-')+'</td><td>'+esc(d?d.agent:'-')+'</td><td>'+esc(coreOf(d)||'-')+'</td><td>'+previewFor(d)+'</td><td id="u-s-'+esc(s.id)+'">'+(st[s.id]||rowState(s))+'</td></tr>'}).join('');
  }
  function setBusy(disabled){
   if(dialog.isConnected)['u-refresh','u-go','u-outdated'].forEach(function(id){$(id).disabled=disabled});

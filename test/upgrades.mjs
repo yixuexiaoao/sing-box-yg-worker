@@ -5,9 +5,9 @@ const mod = await loadWorker();
 const savedFetch = globalThis.fetch;
 try {
   globalThis.fetch = async () => Response.json({ versions: ['1.14.9', '1.15.0-alpha.18'] });
-  assert.deepEqual(await mod.coreVersions(), { latest: '1.14.10', prerelease: '1.15.0-beta.1' });
+  assert.deepEqual(await mod.coreVersions(), { latest: '1.14.11', prerelease: '1.15.0-beta.6' });
   globalThis.fetch = async () => { throw new Error('offline'); };
-  assert.deepEqual(await mod.coreVersions(), { latest: '1.14.10', prerelease: '1.15.0-beta.1' });
+  assert.deepEqual(await mod.coreVersions(), { latest: '1.14.11', prerelease: '1.15.0-beta.6' });
   globalThis.fetch = async () => Response.json({ versions: ['1.16.0-beta.2', '1.15.0'] });
   assert.deepEqual(await mod.coreVersions(), { latest: '1.15.0', prerelease: '1.16.0-beta.2' });
 } finally { globalThis.fetch = savedFetch; }

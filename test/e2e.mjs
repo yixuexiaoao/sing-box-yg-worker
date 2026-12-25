@@ -469,7 +469,7 @@ try {
   check(r.status === 200 && r.body.data.script === 'v99.1' && r.body.data.agent === '9.9.9' && r.body.data.notes[0] === '1、新功能A' && r.body.data.notes.length === 2, 'latest versions parsed from GitHub');
   check(r.body.data.releases.length === 2 && r.body.data.releases[1].version === 'v26.1' && r.body.data.releases[1].notes[0] === 'old', 'latest response includes all script release blocks');
   check(r.body.data.coreNotes['1.14.10'] === 'public notes' && !r.body.data.coreNotes['1.14.11'], 'released core summaries only');
-  check(r.body.data.core === '1.14.10' && r.body.data.corePre === '1.15.0-beta.1', 'latest sing-box core versions (semver sorted, invalid tags ignored)');
+  check(r.body.data.core === '1.14.11' && r.body.data.corePre === '1.15.0-beta.6', 'latest sing-box core versions (semver sorted, invalid tags ignored)');
   check(ghRange === null && ghEncoding === 'identity', 'sbagent version is read from a full uncompressed response');
   check(ghCacheMode === 'no-store', 'GitHub version fetch bypasses the subrequest cache');
   check(ghSignal instanceof AbortSignal, 'GitHub version fetch has a request deadline');
